@@ -1,0 +1,12 @@
+{
+  "name": "savegap",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "node scripts/api.mjs setup",
+    "dev": "concurrently -k -n api,web \"node scripts/api.mjs\" \"vite frontend\"",
+    "build": "vite build frontend"
+  },
+  "dependencies": { "react": "^18.3.1", "react-dom": "^18.3.1" },
+  "devDependencies": { "vite": "^6.0.0", "@vitejs/plugin-react": "^4.3.4", "concurrently": "^9.1.0" }
+}
