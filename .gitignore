@@ -3,18 +3,22 @@
 .env.*
 !.env.example
 
-# Python
+# Python & tests
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.coverage
+*.egg-info/
+dist/
+build/
 
 # Virtual environments
 .venv/
 venv/
 env/
 
-# Terraform / AWS
+# Terraform / AWS Lambda build artifacts
 .terraform/
 *.tfstate
 *.tfstate.*
