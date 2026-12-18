@@ -1,28 +1,21 @@
 #!/usr/bin/env python3
-"""Fog Mode - LIVE connection scorer (no AWS).
+"""Fog Mode - LIVE connection scorer (no AWS).  Score = % chance of making the connection.
 
-Pulls real data, runs decision_engine, prints a 0-100 score.
-  RailRadar  : live status of both trains, historical delay profile, backup trains
-  Open-Meteo : hourly visibility at the meeting station around your predicted arrival
+Evidence (all real data):  RailRadar live status of BOTH trains (+ speed of delay change from the
+halts already passed), RailRadar average-delay profile, the train's own actual delays on its last
+N runs (--samples), Open-Meteo visibility at the meeting station.
 
-Setup:   .env file with  RAIL_RADAR_API_KEY=rr_live_xxx   (or export it as an env var)
-Run:     python live_score.py --suggest BPL        # find real train pairs
-         python live_score.py 12002 12919 BPL
-         python live_score.py 22221 12780 BPL --dest PUNE
-         python live_score.py 12002 12952 BPL --leg1-date 2026-12-17 --leg2-date 2026-12-17
-         python live_score.py 12002 12952 BPL --json
-Library: from live_score import live_connection_score
+Setup:  .env with RAIL_RADAR_API_KEY=rr_live_xxx
+Run:    python live_score.py --suggest BPL
+        python live_score.py 12002 12919 BPL --leg1-date 2026-12-17 --samples 14
+        python live_score.py 12002 12919 BPL --log log.jsonl --json
+Lib:    from live_score import live_connection_score
 """
 from __future__ import annotations
 
-import argparse
-import json
-import math
-import os
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime, timedelta, timezone
+import argparse, json, os, random, re, time
+import urllib.error, urllib.parse, urllib.request
+from datetime import date as Date, datetime, timedelta, timezone
 from pathlib import Path
 
 import decision_engine as de
@@ -30,344 +23,423 @@ import decision_engine as de
 RR_BASE = "https://api.railradar.in/v1"
 OM_BASE = "https://api.open-meteo.com/v1/forecast"
 IST = timezone(timedelta(hours=5, minutes=30))
-LEG2_DELAY_CREDIT = 0.5      # trust only half of leg-2's own delay (it may recover) -> conservative
-HISTORY_DRIFT_WEIGHT = 0.5   # if train usually gains delay before the station, add half of it
-MAX_BACKUP_WINDOW_HR = 12.0  # look for alternatives within 12h after leg-2 departure
+MAX_BACKUP_WINDOW_HR = 12.0
+RETRYABLE = {429, 500, 502, 503, 504}
+SEEN = {"arrived", "at-station", "departed"}
+WMO_FOG = {45: 400.0, 48: 150.0}
+KEY_NAMES = ("RAIL_RADAR_API_KEY", "RAILRADAR_API_KEY")
 
 
 class ApiError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- http
-def http_json(url, headers=None, timeout=12):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "fog-mode/0.4",
-            **(headers or {}),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        msg = ""
+# ================================================================ http
+def http_json(url, headers=None, timeout=8.0, retries=2):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "fog-mode/0.6",
+                                               **(headers or {})})
+    last = None
+    for attempt in range(retries + 1):
         try:
-            body = json.loads(e.read().decode())
-            err = body.get("error") or {}
-            msg = err.get("message") or err.get("code") or ""
-        except Exception:
-            pass
-        raise ApiError(f"HTTP {e.code} {msg}".strip())
-    except Exception as e:
-        raise ApiError(f"network error: {e}")
-
-
-KEY_NAMES = ("RAIL_RADAR_API_KEY", "RAILRADAR_API_KEY")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            msg = ""
+            try:
+                err = json.loads(e.read().decode("utf-8", errors="replace")).get("error") or {}
+                msg = err.get("message") or err.get("code") or ""
+            except Exception:
+                pass
+            last = ApiError(f"HTTP {e.code} {msg}".strip())
+            if e.code in RETRYABLE and attempt < retries:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                time.sleep(min(float(ra), 5.0) if ra and ra.replace(".", "", 1).isdigit()
+                           else 0.35 * 2 ** attempt + random.uniform(0, 0.25))
+                continue
+            raise last
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            last = ApiError(f"network error: {e}")
+            if attempt < retries:
+                time.sleep(0.35 * 2 ** attempt + random.uniform(0, 0.25))
+                continue
+            raise last
+        except Exception as e:
+            raise ApiError(f"network error: {e}")
+    raise last or ApiError("request failed")
 
 
 def load_key():
-    """Env var first, then .env (next to script, current dir, or parent dir). Accepts either key name."""
     for n in KEY_NAMES:
         if os.environ.get(n):
             return os.environ[n].strip()
     here = Path(__file__).resolve().parent
     for p in (here / ".env", Path.cwd() / ".env", here.parent / ".env"):
-        if not p.exists():
-            continue
-        for line in p.read_text(encoding="utf-8-sig").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[7:]
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            v = v.split(" #")[0].strip().strip("'\"")
-            if k.strip() in KEY_NAMES and v:
-                return v
+        if p.exists():
+            for line in p.read_text(encoding="utf-8-sig").splitlines():
+                line = line.strip().removeprefix("export ")
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    v = v.split(" #")[0].strip().strip("'\"")
+                    if k.strip() in KEY_NAMES and v:
+                        return v
     return ""
 
 
 def rr(path, key, **params):
     if not key:
-        raise ApiError("API key not found: put RAIL_RADAR_API_KEY=your_key in a .env file (no spaces around =)")
-    q = {
-        k: ("true" if v is True else "false" if v is False else v)
-        for k, v in params.items()
-        if v is not None
-    }
-    url = f"{RR_BASE}{path}" + (f"?{urllib.parse.urlencode(q)}" if q else "")
-    body = http_json(url, {"Authorization": f"Bearer {key}"})
+        raise ApiError("API key not found: put RAIL_RADAR_API_KEY=your_key in .env")
+    q = {k: ("true" if v is True else "false" if v is False else v) for k, v in params.items() if v is not None}
+    body = http_json(f"{RR_BASE}{path}" + (f"?{urllib.parse.urlencode(q)}" if q else ""),
+                     {"Authorization": f"Bearer {key}"})
     if not body.get("success", True):
         raise ApiError(str((body.get("error") or {}).get("message", "unknown error")))
     return body["data"]
 
 
-# ---------------------------------------------------------------- helpers
+# ================================================================ small helpers
 def first(d, keys):
-    for k in keys:
-        if isinstance(d, dict) and d.get(k) is not None:
-            return d[k]
-    return None
+    return next((d[k] for k in keys if isinstance(d, dict) and d.get(k) is not None), None)
 
 
-def find_stop(data, code):
-    target = str(code or "").upper()
-    for s in data.get("route", []) or []:
-        if str(s.get("stationCode", "")).upper() == target:
-            return s
-    return None
+def safe_float(v, default=None):
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
 
 
-def is_valid_halt(stop, need: str) -> bool:
-    """True if stop exists, is a halt, and has the required arrival or departure timestamp."""
-    if not isinstance(stop, dict):
-        return False
-    if stop.get("isHalt") is False:
-        return False
-    if need == "arrival":
-        return bool(stop.get("scheduledArrival"))
-    if need == "departure":
-        return bool(stop.get("scheduledDeparture"))
-    return False
+def clamp(v, lo, hi): return max(lo, min(hi, v))
+def status_of(stop): return str((stop or {}).get("status", "")).strip().lower()
+
+
+def find_stop_with_idx(data, code):
+    t = str(code or "").upper()
+    for i, s in enumerate(data.get("route") or []):
+        if str(s.get("stationCode", "")).upper() == t:
+            return i, s
+    return None, None
+
+
+def find_stop(data, code): return find_stop_with_idx(data, code)[1]
+
+
+def is_valid_halt(stop, need):
+    return isinstance(stop, dict) and stop.get("isHalt") is not False and bool(
+        stop.get("scheduledArrival" if need == "arrival" else "scheduledDeparture"))
 
 
 def validate_stop(tag, train, station, stop, need):
-    """Both trains must really halt at the station; leg1 must arrive there, leg2 must depart from there."""
-    hint = f"Run: python live_score.py --suggest {station}  to list trains that halt there."
+    hint = f"Run: python live_score.py --suggest {station}"
     if not stop:
         raise ApiError(f"{tag}: train {train} has no halt at {station} on this run. {hint}")
     if stop.get("isHalt") is False:
-        raise ApiError(f"{tag}: train {train} only passes through {station} without stopping. {hint}")
-    if need == "arrival" and not stop.get("scheduledArrival"):
-        raise ApiError(f"{tag}: train {train} STARTS at {station} (no scheduled arrival). {hint}")
-    if need == "departure" and not stop.get("scheduledDeparture"):
-        raise ApiError(f"{tag}: train {train} TERMINATES at {station} (no scheduled departure). {hint}")
+        raise ApiError(f"{tag}: train {train} only passes {station} without stopping. {hint}")
+    if not is_valid_halt(stop, need):
+        raise ApiError(f"{tag}: train {train} has no scheduled {need} at {station} "
+                       f"({'STARTS' if need == 'arrival' else 'TERMINATES'} there). {hint}")
 
 
-def hhmm_on(date, hhmm):
-    h, m = map(int, hhmm.split(":")[:2])
-    return datetime(date.year, date.month, date.day, h, m, tzinfo=IST)
+def exception_types(d):
+    types = set()
+    for e in d.get("exceptions") or []:
+        types.add(str(e.get("type", "")).upper())
+        types |= {str(x.get("type", "")).upper() for x in e.get("multipleExceptions") or []}
+    if status_of(d) in ("cancelled", "canceled"):
+        types.add("CANCELLED")
+    return types
 
 
-def fmt_both(iso_ts: str | None) -> str:
-    if not iso_ts:
-        return "n/a"
-    dt = de.parse_ts(iso_ts)
-    return f"{dt.astimezone(IST).strftime('%Y-%m-%d %H:%M IST')} ({iso_ts})"
+def observed_delay(stop, kind):
+    """Delay actually seen at this stop ('arrival'/'departure'), else None."""
+    if not stop:
+        return None
+    cap = kind.capitalize()
+    st = status_of(stop)
+    seen = st in SEEN if kind == "arrival" else st == "departed"
+    actual = stop.get(f"actual{cap}")
+    if not seen and not (actual and stop.get("provenance") == "observed"):
+        return None
+    if actual and stop.get(f"scheduled{cap}"):
+        return de.minutes_between(de.parse_ts(stop[f"scheduled{cap}"]), de.parse_ts(actual))
+    v = safe_float(stop.get(f"delay{cap}"))
+    if v is None and kind == "arrival" and st == "departed":
+        v = safe_float(stop.get("delayDeparture"))      # train has gone: departure delay is the best proxy
+    return v
 
 
-def margin_to_score(margin_min):
-    if margin_min is None:
-        return 0
-    return round(100 / (1 + math.exp(-(margin_min - 12) / 6)))
+def norm_platform(p):
+    if p is None:
+        return None
+    s = re.sub(r"^(?:PLAT(?:FORM)?|PF)\s*", "", str(p).strip().upper())
+    return None if not s or s in {"0", "-", "--", "TBA", "TBD", "?", "NA", "N/A", "NONE"} else s
 
 
-def confidence(age_sec):
-    if age_sec is None:
-        return 0.5
-    return 1.0 if age_sec < 120 else 0.95 if age_sec < 300 else 0.85 if age_sec < 600 else 0.7
+def platform_walk_adjustment(p1, p2):
+    """(extra mean walk min, extra walk sigma min, note)"""
+    if not p1 or not p2:
+        return 2.0, 1.5, "platform unknown (+2m walk, +1.5m uncertainty)"
+    if p1 == p2:
+        return 0.0, 0.0, None
+    m1, m2 = re.match(r"^(\d+)", p1), re.match(r"^(\d+)", p2)
+    if m1 and m2 and abs(int(m1.group(1)) - int(m2.group(1))) >= 4:
+        return 6.0, 1.0, f"far platform change PF {p1} -> PF {p2} (+6m walk)"
+    return 4.0, 0.5, f"platform change PF {p1} -> PF {p2} (+4m walk)"
 
 
-def parse_date_safe(date_str: str):
-    return datetime.fromisoformat(str(date_str)[:10]).date()
+def fmt_both(ts):
+    return "n/a" if not ts else de.parse_ts(ts).astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
 
 
-# ---------------------------------------------------------------- data fetchers
-def fetch_leg1(key, leg1, station, date, now=None):
-    """Fetch leg1 live data. If no date is given and this run isn't an upcoming halt, try nearby dates."""
-    now = now or datetime.now(timezone.utc)
+# ================================================================ run selection
+def fetch_leg1(key, leg1, station, date, now):
+    """A pinned date is always honoured. Unpinned: prefer a run that has not yet passed the station."""
     p = dict(haltsOnly=True, includeCoordinates=True)
     d = rr(f"/trains/{leg1}/live", key, date=date, **p)
-    if date:
+    if date or "CANCELLED" in exception_types(d):
         return d
-
     stop = find_stop(d, station)
-    status = str((stop or {}).get("status", "")).lower()
-    if is_valid_halt(stop, "arrival") and status != "departed":
+    if is_valid_halt(stop, "arrival") and status_of(stop) != "departed":
         return d
-
-    base_str = d.get("startDate") or now.astimezone(IST).date().isoformat()
-    base = parse_date_safe(base_str)
-    for off in (-1, 1, 2, 3, 4):
-        cand_date = (base + timedelta(days=off)).isoformat()
+    base = Date.fromisoformat(str(d.get("startDate") or now.astimezone(IST).date())[:10])
+    for off in (-1, 1, 2, 3, 4, 5, 6):
         try:
-            d2 = rr(f"/trains/{leg1}/live", key, date=cand_date, **p)
+            d2 = rr(f"/trains/{leg1}/live", key, date=(base + timedelta(days=off)).isoformat(), **p)
         except ApiError:
             continue
         s2 = find_stop(d2, station)
-        st2 = str((s2 or {}).get("status", "")).lower()
-        if is_valid_halt(s2, "arrival") and st2 != "departed":
+        if is_valid_halt(s2, "arrival") and status_of(s2) != "departed":
             return d2
     return d
 
 
-def fetch_leg2(key, leg2, station, date, leg1_arr, now=None):
-    """Pick a leg2 run that halts at station after leg1_arr (and after `now` when auto-selecting)."""
-    now = now or datetime.now(timezone.utc)
+def fetch_leg2(key, leg2, station, date, leg1_arr):
+    """The BOOKED connection = first leg-2 run scheduled to leave at/after leg-1's scheduled arrival.
+    It is chosen by the timetable only - never by 'now' or status - so a late or already-departed
+    leg-2 can never be silently swapped for tomorrow's train."""
     p = dict(haltsOnly=True)
     if date:
         return rr(f"/trains/{leg2}/live", key, date=date, **p)
-
-    earliest_allowed = max(leg1_arr, now)
-    best = None
-    base = earliest_allowed.astimezone(IST).date()
-    tries = [None] + [(base + timedelta(days=o)).isoformat() for o in (-1, 0, 1, 2, 3)]
-
-    for d_str in tries:
+    probe = rr(f"/trains/{leg2}/live", key, **p)
+    stop = find_stop(probe, station)
+    validate_stop("leg2", leg2, station, stop, "departure")
+    day_off = int(stop.get("departureDay") or 1) - 1
+    tod = de.parse_ts(stop["scheduledDeparture"]).astimezone(IST).time()
+    for off in range(8):
+        dep_day = leg1_arr.astimezone(IST).date() + timedelta(days=off)
+        if datetime.combine(dep_day, tod, IST) < leg1_arr:
+            continue
+        start = (dep_day - timedelta(days=day_off)).isoformat()
+        if start == str(probe.get("startDate")):
+            return probe
         try:
-            data = rr(f"/trains/{leg2}/live", key, date=d_str, **p)
+            return rr(f"/trains/{leg2}/live", key, date=start, **p)
         except ApiError:
-            continue
-        stop = find_stop(data, station)
-        if not is_valid_halt(stop, "departure"):
-            continue
-        dep = de.parse_ts(stop["scheduledDeparture"])
-        status = str(stop.get("status", "")).lower()
-        if status == "departed" or dep < earliest_allowed:
-            continue
-        if best is None or dep < best[0]:
-            best = (dep, data)
-        if d_str is None and best:
-            break
-
-    if best:
-        return best[1]
-    raise ApiError(
-        f"no upcoming run of train {leg2} departing {station} after {earliest_allowed.astimezone(IST).strftime('%Y-%m-%d %H:%M IST')}; "
-        f"pass --leg2-date YYYY-MM-DD to inspect a specific run"
-    )
+            continue                                   # train does not run that day
+    raise ApiError(f"no run of train {leg2} at {station} within a week; pass --leg2-date")
 
 
-def history_profile(key, leg1, data1, station, meet_stop, notes):
-    """Use RailRadar's historical average delay profile to estimate recovery / drift before the station."""
-    out = {"available": False}
-    try:
-        h = rr(f"/trains/{leg1}/delay", key)
-    except ApiError as e:
-        notes.append(f"history unavailable ({e})")
-        return None, out
-    rows = {str(r.get("stationCode", "")).upper(): r for r in h.get("route", []) or []}
-    out["punctuality_pct"] = (h.get("summary") or {}).get("punctualityPercentage")
-    delay_of = lambda r: first(r, ["arrivalDelayMinutes", "delayArrival"]) if r else None
-    meet = delay_of(rows.get(station))
-    prev_code = ((data1.get("previousHalt") or {}).get("stationCode") or "").upper()
-    here = delay_of(rows.get(prev_code))
-    if here is None and h.get("route"):
-        here = delay_of(h["route"][0]) or 0.0
-    if meet is None or here is None:
-        notes.append("history has no row for the meeting station")
-        return None, out
-    out.update(
-        available=True,
-        avg_delay_at_station=meet,
-        avg_delay_at_prev_halt=here,
-        prev_halt=prev_code or None,
-    )
-
-    hours = None
-    prev_stop = find_stop(data1, prev_code) if prev_code else None
-    if prev_stop and meet_stop and meet_stop.get("scheduledArrival"):
-        a = prev_stop.get("scheduledDeparture") or prev_stop.get("scheduledArrival")
-        if a:
-            hours = de.minutes_between(de.parse_ts(a), de.parse_ts(meet_stop["scheduledArrival"])) / 60.0
-    recovery_cap = max(0.0, here - meet)
-    drift = max(0.0, meet - here)
-    profile = {
-        "recovery_min_per_hr": recovery_cap / max(hours or 3.0, 0.25),
-        "max_recovery_min": recovery_cap,
-    }
-    out.update(typical_recovery_min=round(recovery_cap, 1), typical_drift_min=round(drift, 1))
-    return (profile, drift), out
+# ================================================================ pair sanity
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
-def resolve_leg1_delay(
-    d1: dict,
-    s1: dict,
-    hist_info: dict,
-    drift: float,
-    *,
-    last_known: dict | None = None,
-    max_cache_age_sec: int = 900,
-    drift_weight: float = HISTORY_DRIFT_WEIGHT,
-    now: datetime | None = None,
-) -> dict:
-    """Resolve leg-1 delay consistently without jumping wildly on a single feed blip.
+def check_pair(d1, d2, leg1, leg2, station, i1, i2, s_arr, s_dep, walk, origin, dest, strict=True):
+    """Is this a sensible journey? Returns (info, warnings); raises ApiError on a nonsense pair."""
+    errs, warns = [], []
+    t1, t2 = d1.get("train") or {}, d2.get("train") or {}
+    r1, r2 = [str(x).lower() for x in t1.get("runDays") or []], [str(x).lower() for x in t2.get("runDays") or []]
+    info = {"leg1_runs_on": r1 or None, "leg2_runs_on": r2 or None}
+    if str(leg1) == str(leg2):
+        errs.append("leg1 and leg2 are the same train")
+    for tag, d, rd in (("leg1", d1, r1), ("leg2", d2, r2)):      # run day = weekday the journey STARTS
+        if rd and d.get("startDate"):
+            wd = DAYS[Date.fromisoformat(str(d["startDate"])[:10]).weekday()]
+            info[f"{tag}_start_weekday"] = wd
+            if wd not in rd:
+                errs.append(f"{tag} run {d['startDate']} is a {wd}, but that train runs only on {','.join(rd)}")
+    route1, route2 = d1.get("route") or [], d2.get("route") or []
+    code = lambda s: str(s.get("stationCode", "")).upper()
+    before1 = {code(s) for s in route1[:i1]}
+    after2 = [code(s) for s in route2[i2 + 1:]]
+    if origin and origin.upper() not in before1:
+        errs.append(f"leg1 {leg1} does not halt at {origin.upper()} before {station}")
+    if dest and dest.upper() not in after2:
+        errs.append(f"leg2 {leg2} does not halt at {dest.upper()} after {station} "
+                    f"(it goes on to {(t2.get('destination') or {}).get('code') or after2[-1:] or 'its terminus'})")
+    src1 = str((t1.get("source") or {}).get("code") or "").upper()
+    if src1 and src1 in after2 and not (origin and origin.upper() != src1):
+        warns.append(f"leg2 heads back towards {src1}, where leg1 started - check the direction")
+    gap = de.minutes_between(s_arr, s_dep)
+    info["scheduled_gap_min"] = round(gap)
+    if gap < walk:
+        warns.append(f"scheduled gap {gap:.0f} min is shorter than the {walk:g} min change time: impossible even if on time")
+    if errs:
+        if strict:
+            raise ApiError("not a sensible pair: " + "; ".join(errs) + " (use --lenient to only warn)")
+        warns += errs
+    return info, warns
 
-    Priority:
-      1. Actual observed arrival delay at the transfer station
-      2. Fresh live delay from RailRadar (+ partial historical drift)
-      3. Recent last-known live delay (if cached and within max_cache_age_sec)
-      4. Historical average delay at the station (future run / no live feed)
-      5. 0.0 min fallback
-    """
-    now = now or datetime.now(timezone.utc)
-    status = str((s1 or {}).get("status", "")).lower()
-    stop_delay = first(s1, ["delayArrival", "arrivalDelayMinutes"])
 
-    if status in ("arrived", "departed") and stop_delay is not None:
-        val = float(stop_delay)
-        return {
-            "raw_delay_min": val,
-            "engine_delay_min": val,
-            "source": "observed-at-station",
-            "last_seen_at": d1.get("lastUpdatedAt") or de.iso(now),
-            "is_live": True,
-            "confidence_cap": 1.0,
-        }
+# ================================================================ real-time signals
+def last_observed_halt(route, idx):
+    """Nearest halt before `idx` the train has already left (where the live delay was last 'pinned')."""
+    for i in range(idx - 1, -1, -1):
+        s = route[i]
+        if s.get("isHalt") is not False and status_of(s) == "departed" and observed_delay(s, "departure") is not None:
+            return i, s
+    return None, None
 
-    if bool(d1.get("isLive")) and d1.get("delayMinutes") is not None:
-        val = float(d1["delayMinutes"])
-        return {
-            "raw_delay_min": val,
-            "engine_delay_min": val + drift_weight * float(drift or 0.0),
-            "source": "live",
-            "last_seen_at": d1.get("lastUpdatedAt") or de.iso(now),
-            "is_live": True,
-            "confidence_cap": 1.0,
-        }
 
+def observed_trend(route, idx):
+    """Least-squares speed of delay change (min per hour) over the last <=4 halts the train has left."""
+    pts = []
+    for s in route[:idx]:
+        if s.get("isHalt") is not False and status_of(s) == "departed":
+            dl = observed_delay(s, "departure")
+            ts = s.get("actualDeparture") or s.get("scheduledDeparture")
+            if dl is not None and ts:
+                pts.append((de.parse_ts(ts).timestamp() / 3600.0, dl))
+    pts = pts[-4:]
+    if len(pts) < 2 or pts[-1][0] - pts[0][0] < 25 / 60:
+        return None
+    mx, my = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+    var = sum((p[0] - mx) ** 2 for p in pts)
+    return None if var < 1e-9 else round(sum((p[0] - mx) * (p[1] - my) for p in pts) / var, 2)
+
+
+def resolve_leg1(d1, s1, last_known, now, train, max_cache_sec=1800):
+    """observed > live (with single-tick glitch guards) > recent cached live > None (caller uses history)."""
+    run = d1.get("startDate")
+    seen = observed_delay(s1, "arrival")
+    nlk = lambda delay, ts, src, zs=0, ss=0: {"train": str(train), "run_start_date": run, "delay_min": delay,
+                                              "last_seen_at": ts, "source": src, "zero_streak": zs, "spike_streak": ss}
+    if seen is not None:
+        ts = d1.get("lastUpdatedAt") or de.iso(now)
+        return {"source": "observed", "delay_min": seen, "last_seen_at": ts, "conf_cap": 1.0,
+                "notes": [], "next_last_known": nlk(seen, ts, "observed")}
+
+    cache = None
     if last_known and last_known.get("delay_min") is not None and last_known.get("last_seen_at"):
-        age_sec = max((now - de.parse_ts(last_known["last_seen_at"])).total_seconds(), 0.0)
-        if age_sec <= max_cache_age_sec:
-            val = float(last_known["delay_min"])
-            return {
-                "raw_delay_min": val,
-                "engine_delay_min": val + drift_weight * float(drift or 0.0),
-                "source": "cached-live",
-                "last_seen_at": last_known["last_seen_at"],
-                "is_live": True,
-                "confidence_cap": 0.85,
-            }
+        if str(last_known.get("train", train)) == str(train) and (
+                not run or not last_known.get("run_start_date") or last_known["run_start_date"] == run):
+            cache = last_known
+    age = lambda c: max((now - de.parse_ts(c["last_seen_at"])).total_seconds(), 0.0)
 
-    if hist_info.get("available") and hist_info.get("avg_delay_at_station") is not None:
-        val = float(hist_info["avg_delay_at_station"])
-        return {
-            "raw_delay_min": val,
-            "engine_delay_min": val,
-            "source": "history-prior",
-            "last_seen_at": de.iso(now),
-            "is_live": False,
-            "confidence_cap": 0.6,
-        }
+    live = safe_float(d1.get("delayMinutes")) if d1.get("isLive") else None
+    if live is not None:
+        api_ts, notes, delay, cap, zs, ss = d1.get("lastUpdatedAt"), [], live, 1.0, 0, 0
+        if api_ts is None:
+            cap = 0.8
+            notes.append("live response omitted lastUpdatedAt; treated as stale")
+        if cache and age(cache) <= 900:
+            prev = float(cache["delay_min"])
+            if prev >= 15 and live <= 0:                              # glitch: sudden reset to on-time
+                zs = int(cache.get("zero_streak", 0)) + 1
+                if zs <= 1:
+                    delay, cap = prev, 0.75
+                    notes.append(f"single-tick jump to {live:g}m damped (holding {prev:g}m)")
+            elif live - prev > 60 and age(cache) <= 600:             # glitch: sudden huge spike
+                ss = int(cache.get("spike_streak", 0)) + 1
+                if ss <= 1:
+                    delay, cap = prev + 0.5 * (live - prev), 0.8
+                    notes.append(f"sudden spike {prev:g}m -> {live:g}m damped to {delay:g}m")
+            if api_ts is None and abs(live - prev) <= 1.0:
+                api_ts = cache["last_seen_at"]
+        return {"source": "live", "delay_min": delay, "last_seen_at": api_ts, "conf_cap": cap, "notes": notes,
+                "next_last_known": nlk(delay, api_ts or (cache or {}).get("last_seen_at"), "live", zs, ss)}
 
-    return {
-        "raw_delay_min": 0.0,
-        "engine_delay_min": 0.0,
-        "source": "none",
-        "last_seen_at": de.iso(now),
-        "is_live": False,
-        "confidence_cap": 0.5,
-    }
+    if cache and age(cache) <= max_cache_sec:
+        return {"source": "cached-live", "delay_min": float(cache["delay_min"]), "last_seen_at": cache["last_seen_at"],
+                "conf_cap": 0.8, "notes": ["live feed missing; holding last known delay with wider uncertainty"],
+                "next_last_known": cache}
+    return None
 
 
-def station_coords(key, station, stop, notes):
-    lat = first(stop or {}, ["lat", "latitude"])
-    lon = first(stop or {}, ["lng", "lon", "longitude"])
+# ================================================================ past performance
+def build_history(key, train, d, station, idx, kind, now, notes, raw=None, tag=""):
+    """RailRadar average-delay profile -> {meet, here, rem_frac, sigma, punctuality}."""
+    try:
+        h = raw if raw is not None else rr(f"/trains/{train}/delay", key)
+    except ApiError as e:
+        notes.append(f"{tag} history unavailable ({e})")
+        return {}
+    rows = {str(r.get("stationCode", "")).upper(): r for r in h.get("route") or []}
+    col = ["arrivalDelayMinutes", "delayArrival"] if kind == "arrival" else ["departureDelayMinutes", "delayDeparture"]
+    meet = safe_float(first(rows.get(station), col))
+    if meet is None:
+        notes.append(f"{tag} history has no row for {station}")
+        return {}
+    out = {"meet": meet}
+    punct = safe_float((h.get("summary") or {}).get("punctualityPercentage"))
+    out["punctuality_pct"] = punct
+    out["sigma"] = max(clamp((100 - punct) * 0.4, 6, 30) if punct is not None else 20.0, 0.6 * meet)
+    route = d.get("route") or []
+    ai, anchor = last_observed_halt(route, idx) if idx is not None else (None, None)
+    if anchor is not None:
+        code = str(anchor.get("stationCode", "")).upper()
+        here = safe_float(first(rows.get(code), ["departureDelayMinutes", "delayDeparture"]))
+        if here is not None:
+            out.update(here=here, anchor=code)
+            a_ts = anchor.get("actualDeparture") or anchor.get("scheduledDeparture")
+            m_ts = (route[idx].get("scheduledArrival") if kind == "arrival" else route[idx].get("scheduledDeparture"))
+            if a_ts and m_ts:
+                seg = max(de.minutes_between(de.parse_ts(anchor["scheduledDeparture"]), de.parse_ts(m_ts)), 15.0) \
+                    if anchor.get("scheduledDeparture") else 180.0
+                cur = safe_float(d.get("delayMinutes"), 0.0) or 0.0
+                rem = max(de.minutes_between(now, de.parse_ts(m_ts) + timedelta(minutes=max(cur, 0))), 0.0)
+                out["rem_frac"] = round(clamp(rem / seg, 0.0, 1.0), 2)
+    return out
+
+
+def recent_runs(key, train, start_date, days, notes):
+    """This train's ACTUAL delays on its last `days` runs (API keeps 30 days): [{code: (arr, dep)}].
+    One API call per day - cache the result (it changes once a day)."""
+    runs, base = [], Date.fromisoformat(str(start_date)[:10])
+    for back in range(1, min(days, 30) + 1):
+        try:
+            d = rr(f"/trains/{train}/live", key, date=(base - timedelta(days=back)).isoformat(), haltsOnly=True)
+        except ApiError as e:
+            if "429" in str(e):
+                notes.append("rate limited while fetching past runs; using what was collected")
+                break
+            continue
+        row = {}
+        for s in d.get("route") or []:
+            if s.get("isHalt") is False:
+                continue
+            a, dp = observed_delay(s, "arrival"), observed_delay(s, "departure")
+            if a is not None or dp is not None:
+                row[str(s.get("stationCode", "")).upper()] = (a, dp)
+        if row:
+            runs.append(row)
+    return runs
+
+
+def empirical_fit(runs, anchor, station, x_now):
+    """Fit arrival-delay-at-station ~ departure-delay-at-anchor on past runs (shrunk slope)."""
+    pairs = [(r[anchor][1], r[station][0]) for r in runs
+             if anchor in r and station in r and r[anchor][1] is not None and r[station][0] is not None]
+    n = len(pairs)
+    if n < 8 or x_now is None:
+        return None
+    mx, my = sum(p[0] for p in pairs) / n, sum(p[1] for p in pairs) / n
+    var = sum((p[0] - mx) ** 2 for p in pairs)
+    b_raw = sum((p[0] - mx) * (p[1] - my) for p in pairs) / var if var > 1e-6 else 0.8
+    b = clamp((n * b_raw + 5 * 0.8) / (n + 5), 0.0, 1.2)
+    a = my - b * mx
+    res = sorted(y - (a + b * x) for x, y in pairs)
+    q = lambda f: res[min(int(f * n), n - 1)]
+    infl = (1 + 1 / n) ** 0.5
+    return {"mu": max(a + b * x_now, 0.0), "se": max(-q(0.16), 2.0) * infl, "sl": max(q(0.84), 3.0) * infl, "n": n}
+
+
+# ================================================================ weather
+def station_coords(key, station, stop, notes, override=None):
+    if override and None not in override:
+        return override
+    lat, lon = first(stop or {}, ["lat", "latitude"]), first(stop or {}, ["lng", "lon", "longitude"])
     if lat is not None and lon is not None:
         return lat, lon
     try:
@@ -378,394 +450,353 @@ def station_coords(key, station, stop, notes):
         return None, None
 
 
-def fetch_visibility(lat, lon, when):
-    q = urllib.parse.urlencode({
-        "latitude": lat,
-        "longitude": lon,
-        "hourly": "visibility,weather_code",
-        "past_days": 1,
-        "forecast_days": 3,
-        "timezone": "UTC",
-    })
-    h = http_json(f"{OM_BASE}?{q}")["hourly"]
-    when_utc = when.astimezone(timezone.utc)
-    pts = []
-    for t, v, c in zip(h["time"], h["visibility"], h.get("weather_code") or [None] * len(h["time"])):
-        dt = datetime.fromisoformat(t).replace(tzinfo=timezone.utc)
-        if abs((dt - when_utc).total_seconds()) <= 3600 and v is not None:
-            pts.append((v, c, dt))
-    if not pts:
-        raise ApiError("arrival time outside Open-Meteo forecast window")
-    v, c, dt = min(pts, key=lambda p: p[0])  # worst hour within +-1h
-    return {"visibility_m": v, "weather_code": c, "hour_utc": dt.isoformat()}
+def fetch_weather_hourly(lat, lon):
+    q = urllib.parse.urlencode({"latitude": lat, "longitude": lon, "hourly": "visibility,weather_code",
+                                "past_days": 1, "forecast_days": 3, "timezone": "UTC"})
+    return http_json(f"{OM_BASE}?{q}")["hourly"]
 
 
-def norm_name(name: str) -> str:
-    return " ".join(w for w in (name or "").lower().split() if w not in {"express", "sf", "superfast", "special"})
+def fetch_visibility(lat, lon, when, *, now, hourly_data=None):
+    """Worst visibility in the hour around arrival, plus worst over the approach; WMO fog code as fallback."""
+    try:
+        h = hourly_data if hourly_data is not None else fetch_weather_hourly(lat, lon)
+        w, n = when.astimezone(timezone.utc), now.astimezone(timezone.utc)
+        times = h["time"]
+        vis, codes = h.get("visibility") or [None] * len(times), h.get("weather_code") or [None] * len(times)
+        core, wide = [], []
+        for t, v, c in zip(times, vis, codes):
+            dt, inferred = datetime.fromisoformat(t).replace(tzinfo=timezone.utc), False
+            if v is None and c in WMO_FOG:
+                v, inferred = WMO_FOG[c], True
+            if v is None:
+                continue
+            pt = (float(v), c, dt, inferred)
+            if max(w - timedelta(hours=2.5), n - timedelta(minutes=30)) <= dt <= w + timedelta(minutes=45):
+                wide.append(pt)
+            if max(w - timedelta(hours=1), n - timedelta(minutes=30)) <= dt <= w + timedelta(minutes=30):
+                core.append(pt)
+    except (KeyError, ValueError, TypeError) as e:
+        raise ApiError(f"unexpected weather response: {e}")
+    chosen = core or wide
+    if not chosen:
+        raise ApiError("arrival time outside forecast window")
+    v, c, dt, inf = min(chosen, key=lambda p: p[0])
+    return {"visibility_m": v, "approach_min_visibility_m": min(p[0] for p in wide) if wide else v,
+            "weather_code": c, "visibility_inferred": inf, "hour_utc": dt.isoformat()}
 
 
-def fetch_backups(key, station, dest, leg2_dep, leg2_no, leg2_name, predicted_arrival, required_transfer_min, notes):
-    """Find realistic alternative trains from `station` to `dest` after leg2_dep within MAX_BACKUP_WINDOW_HR.
-
-    Returns (backups_list, meta_dict).
-    """
-    meta = {
-        "dest": dest.upper() if dest else None,
-        "window_hr": MAX_BACKUP_WINDOW_HR,
-        "raw_trains_seen": 0,
-    }
+# ================================================================ backups
+def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk, walk_sd, notes):
+    """Trains to `dest` leaving after you could realistically be there, ranked by the chance of catching
+    them (then earliest arrival). Departures are timetable times; their own delays are not fetched."""
+    meta = {"dest": dest, "window_hr": MAX_BACKUP_WINDOW_HR, "raw_trains_seen": 0}
     if not dest:
         return [], meta
-    dest = dest.upper()
-    max_dep = leg2_dep + timedelta(hours=MAX_BACKUP_WINDOW_HR)
-    leg2_norm = norm_name(leg2_name or "")
-    seen_nos = {str(leg2_no)}
-    candidates = []
-
-    for off in (0, 1):
-        date = leg2_dep.astimezone(IST).date() + timedelta(days=off)
+    found, seen = [], {str(leg2_no)}
+    day = earliest.astimezone(IST).date()
+    while day <= latest.astimezone(IST).date():
         try:
-            data = rr(f"/trains/between/{station}/{dest}", key, date=date.isoformat())
+            data = rr(f"/trains/between/{station}/{dest}", key, date=day.isoformat())
         except ApiError as e:
-            notes.append(f"backup lookup for {station}->{dest} on {date} failed ({e})")
-            continue
-
-        trains = data.get("trains", []) or []
+            notes.append(f"backup lookup {station}->{dest} on {day} failed ({e})")
+            data = {}
+        trains = data.get("trains") or []
         meta["raw_trains_seen"] += len(trains)
         for t in trains:
             tr = t.get("train") or {}
             no = str(tr.get("number") or "")
-            hhmm = (t.get("from") or {}).get("departure")
-            if not no or not hhmm or no in seen_nos:
+            m = re.match(r"^\s*(\d{1,2}):(\d{2})", str((t.get("from") or {}).get("departure") or ""))
+            if not no or not m or no in seen:
                 continue
-            dep = hhmm_on(date, hhmm)
-            if dep <= leg2_dep or dep > max_dep:
+            dep = datetime(day.year, day.month, day.day, int(m.group(1)), int(m.group(2)), tzinfo=IST)
+            if dep < earliest or dep > latest:
                 continue
-            name = tr.get("name") or no
-            if norm_name(name) == leg2_norm and abs((dep - leg2_dep).total_seconds()) <= 300:
-                continue
-            seen_nos.add(no)
-            margin = round(de.minutes_between(predicted_arrival, dep) - required_transfer_min, 1)
-            candidates.append({
-                "train_no": no,
-                "name": name,
-                "to": dest,
-                "departure": de.iso(dep),
-                "margin_min": margin,
-                "_dep_dt": dep,
-            })
-
-    candidates.sort(key=lambda c: c["_dep_dt"])
-    feasible = [c for c in candidates if c["margin_min"] >= 0]
-    ordered = feasible + [c for c in candidates if c["margin_min"] < 0]
-    out = [{k: v for k, v in c.items() if not k.startswith("_")} for c in ordered[:3]]
+            seen.add(no)
+            am = re.match(r"^\s*(\d{1,2}):(\d{2})", str((t.get("to") or {}).get("arrival") or ""))
+            arr = None
+            if am:
+                arr = datetime(day.year, day.month, day.day, int(am.group(1)), int(am.group(2)), tzinfo=IST)
+                arr += timedelta(days=1) if arr < dep else timedelta(0)
+            item = {"train_no": no, "name": tr.get("name") or no, "to": dest, "departure": de.iso(dep),
+                    "probability": round(de.p_connect(A, {"exact": 0.0}, de.minutes_between(s_arr, dep),
+                                                      walk, walk_sd), 3), "_k": (arr or dep, dep)}
+            if arr:
+                item["arrival"] = de.iso(arr)
+            found.append(item)
+        day += timedelta(days=1)
+    good = sorted((c for c in found if c["probability"] >= 0.7), key=lambda c: c["_k"])
+    rest = sorted((c for c in found if c["probability"] < 0.7), key=lambda c: -c["probability"])
+    out = []
+    for c in (good + rest)[:3]:
+        c = {k: v for k, v in c.items() if k != "_k"}
+        c["feasibility"] = "comfortable" if c["probability"] >= 0.9 else "tight" if c["probability"] >= 0.7 else "unlikely"
+        out.append(c)
     return out, meta
 
 
-# ---------------------------------------------------------------- main pipeline
-def live_connection_score(
-    leg1,
-    leg2,
-    station,
-    *,
-    dest=None,
-    leg1_date=None,
-    leg2_date=None,
-    api_key=None,
-    transfer_min=10,
-    variance_min=3,
-    watch_margin_min=25,
-    last_known_leg1=None,
-    now=None,
-):
+# ================================================================ pipeline
+def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg2_date=None, api_key=None,
+                          transfer_min=10.0, variance_min=3.0, sample_days=0, max_gap_hr=12.0, origin=None, strict=True, past_runs=None,
+                          history1=None, history2=None, last_known_leg1=None, prev_state=None,
+                          weather_hourly=None, coords_override=None, params=None, now=None):
+    """Cache-friendly: pass past_runs / history1 / history2 / weather_hourly from DynamoDB (they change
+    slowly) and persist result['pin'], result['next_last_known'] and result['cache']['past_runs']."""
     key = api_key or load_key()
     station = station.upper()
-    dest = dest.upper() if dest else None
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = de.parse_ts(now) if now else datetime.now(timezone.utc)
     notes, warnings = [], []
 
-    # 1) live status of leg1
-    d1 = fetch_leg1(key, leg1, station, leg1_date, now=now)
-    s1 = find_stop(d1, station)
+    # ---- leg 1
+    d1 = fetch_leg1(key, leg1, station, leg1_date, now)
+    ex1 = exception_types(d1)
+    i1, s1 = find_stop_with_idx(d1, station)
     validate_stop("leg1", leg1, station, s1, "arrival")
-    if str(s1.get("status", "")).lower() == "departed":
-        return {
-            "score": 0,
-            "verdict": de.MISSED,
-            "margin_min": None,
-            "confidence": 1.0,
-            "reason": (
-                f"train {leg1} has already departed {station} on this run "
-                f"(start date {d1.get('startDate')}); pass --leg1-date for another run"
-            ),
-            "warnings": [],
-            "notes": [],
-        }
-    sched_arr = de.parse_ts(s1["scheduledArrival"])
+    s_arr = de.parse_ts(s1["scheduledArrival"])
+    if status_of(s1) == "departed" and not leg1_date:
+        notes.append(f"leg1 run {d1.get('startDate')} already left {station}; using its actual arrival "
+                     "(pass --leg1-date / pin the run if you meant another day)")
 
-    # 2) live status of leg2 (upcoming run after both leg1_arr and now)
-    d2 = fetch_leg2(key, leg2, station, leg2_date, sched_arr, now=now)
-    s2 = find_stop(d2, station)
+    # ---- leg 2 (the booked run)
+    d2 = fetch_leg2(key, leg2, station, leg2_date, s_arr)
+    ex2 = exception_types(d2)
+    i2, s2 = find_stop_with_idx(d2, station)
     validate_stop("leg2", leg2, station, s2, "departure")
-    sched_dep_t = de.parse_ts(s2["scheduledDeparture"])
-
+    s_dep = de.parse_ts(s2["scheduledDeparture"])
+    if s_dep < s_arr:
+        raise ApiError("leg2 is scheduled to leave before leg1 arrives; check the dates")
+    gap_hr = de.minutes_between(s_arr, s_dep) / 60.0
+    if gap_hr > max_gap_hr:
+        days = ",".join((d2.get("train") or {}).get("runDays") or []) or "unknown"
+        raise ApiError(
+            f"not a real connection: leg1 {leg1} reaches {station} {fmt_both(de.iso(s_arr))} but the next "
+            f"{leg2} departure is {fmt_both(de.iso(s_dep))} ({gap_hr:.0f} h later; {leg2} runs on: {days}). "
+            f"Pick a leg2 that leaves within {max_gap_hr:g} h (use --suggest {station}), or pass --max-gap-hr.")
     for tag, d in (("leg1", d1), ("leg2", d2)):
-        for ex in d.get("exceptions") or []:
-            warnings.append(f"{tag}: {ex.get('type')} - {ex.get('message')}")
+        warnings += [f"{tag}: {e.get('type')} - {e.get('message')}" for e in d.get("exceptions") or []]
+    p1n, p2n = norm_platform(s1.get("platform")), norm_platform(s2.get("platform"))
+    walk_need = float(transfer_min) + platform_walk_adjustment(p1n, p2n)[0]
+    pair_info, pair_warns = check_pair(d1, d2, leg1, leg2, station, i1, i2, s_arr, s_dep, walk_need,
+                                       origin, dest, strict)
+    warnings += pair_warns
 
-    if str(s2.get("status", "")).lower() == "departed":
-        return {
-            "score": 0,
-            "verdict": de.MISSED,
-            "margin_min": None,
-            "confidence": 1.0,
-            "reason": (
-                f"train {leg2} has already departed {station} on this run "
-                f"(start date {d2.get('startDate')}); pass --leg2-date for another run"
-            ),
-            "warnings": warnings,
-            "notes": notes,
-        }
+    # ---- past performance for leg 1
+    hist1 = build_history(key, leg1, d1, station, i1, "arrival", now, notes, history1, "leg1")
+    runs = past_runs
+    if runs is None and sample_days:
+        runs = recent_runs(key, leg1, d1.get("startDate"), sample_days, notes)
+    emp = None
+    if runs:
+        hist1["samples"] = [r[station][0] for r in runs if station in r and r[station][0] is not None]
+        ai, anchor = last_observed_halt(d1.get("route") or [], i1)
+        if anchor is not None:
+            emp = empirical_fit(runs, str(anchor.get("stationCode", "")).upper(), station,
+                                observed_delay(anchor, "departure"))
+        if emp is None:
+            notes.append(f"{len(runs)} past runs found; not enough matching data for a fitted relation")
 
-    # 3) history -> recovery profile + drift
-    hist, hist_info = history_profile(key, leg1, d1, station, s1, notes)
-    profile, drift = (hist if hist else (None, 0.0))
-
-    # 4) resolve leg1 delay with blip-resistant priority chain
-    d_info = resolve_leg1_delay(
-        d1,
-        s1,
-        hist_info,
-        drift,
-        last_known=last_known_leg1,
-        now=now,
-    )
-    delay = d_info["raw_delay_min"]
-    delay_for_engine = d_info["engine_delay_min"]
-    delay_src = d_info["source"]
-    last_seen = d_info["last_seen_at"]
-    live1 = d_info["is_live"]
-
-    if delay_src == "cached-live":
-        notes.append("leg1 live feed temporarily missing; holding recent cached live delay with staleness buffer")
-    elif delay_src == "history-prior":
-        notes.append("leg1 has no live delay; using historical average")
-    elif delay_src == "none":
-        notes.append("leg1 has no live delay or history; assuming on time")
-
-    # 5) leg2 own delay (partial credit) -> effective departure
-    delay2 = first(s2, ["delayDeparture"])
-    if delay2 is None and d2.get("isLive"):
-        delay2 = d2.get("delayMinutes")
-    delay2 = max(float(delay2 or 0), 0.0) * LEG2_DELAY_CREDIT
-    eff_dep = sched_dep_t + timedelta(minutes=delay2)
-
-    # 6) platform mismatch -> longer walk
-    p1, p2 = s1.get("platform"), s2.get("platform")
-    extra_var = 4 if (p1 and p2 and str(p1) != str(p2)) else 0
-
-    # 7) weather at predicted arrival
-    lat, lon = station_coords(key, station, s1, notes)
-    weather = {"visibility_m": None}
-    if lat is not None:
-        try:
-            weather = fetch_visibility(lat, lon, sched_arr + timedelta(minutes=delay))
-        except ApiError as e:
-            notes.append(f"weather unavailable ({e}); fog penalty skipped")
-
-    # 8) run engine (without raw leg2_alternatives first, then fetch backups only when margin < watch_margin_min)
-    required_transfer = float(transfer_min) + float(variance_min) + extra_var
-    trip = {
-        "leg1_train": leg1,
-        "leg1_sched_arrival": de.iso(sched_arr),
-        "leg2_train": leg2,
-        "leg2_departure": de.iso(eff_dep),
-        "transfer_station": station,
-        "platform_transfer_min": transfer_min,
-        "platform_variance_min": variance_min + extra_var,
-        "watch_margin_min": watch_margin_min,
-        "leg2_alternatives": [],
-    }
-    tel = {"delay_min": delay_for_engine, "last_seen_at": last_seen if live1 else de.iso(now)}
-    res = de.evaluate(trip, tel, weather, profile or de.DEFAULT_PROFILE, now)
-
-    target_dest = dest or ((d2.get("train") or {}).get("destination") or {}).get("code")
-    backups = []
-    backup_meta = {"dest": target_dest, "window_hr": MAX_BACKUP_WINDOW_HR, "raw_trains_seen": 0, "skipped": True}
-    fallback = None
-    if res["margin_min"] < watch_margin_min:
-        backups, b_meta = fetch_backups(
-            key,
-            station,
-            target_dest,
-            eff_dep,
-            leg2,
-            d2.get("trainName") or "",
-            de.parse_ts(res["predicted_arrival"]),
-            required_transfer,
-            notes,
-        )
-        backup_meta = {**b_meta, "skipped": False}
-        fallback = backups[0] if backups else None
+    # ---- leg 1 telemetry
+    r1 = resolve_leg1(d1, s1, last_known_leg1, now, leg1)
+    if r1:
+        notes += r1["notes"]
+        tel1 = {"source": r1["source"], "delay_min": r1["delay_min"], "last_seen_at": r1["last_seen_at"]}
+        conf_cap, nlk = r1["conf_cap"], r1["next_last_known"]
     else:
-        notes.append(f"backup search skipped (margin {res['margin_min']}m >= watch threshold {watch_margin_min}m)")
+        has_h = hist1.get("meet") is not None or len(hist1.get("samples") or []) >= 5
+        tel1 = {"source": "history" if has_h else "none", "delay_min": float(hist1.get("meet") or 0.0),
+                "last_seen_at": None}
+        conf_cap, nlk = (0.6 if has_h else 0.45), None
+        first_dep = ((d1.get("route") or [{}])[0]).get("scheduledDeparture")
+        if first_dep and now < de.parse_ts(first_dep):
+            live_reason = f"this run has not started yet (leaves its origin {fmt_both(first_dep)})"
+        else:
+            live_reason = "RailRadar has no live position/delay for this run right now"
+        notes.append(f"leg1 has NO live delay: {live_reason}. Using typical delay from past runs"
+                     if has_h else f"leg1 has NO live delay ({live_reason}) and no history: generic assumptions only")
+    if tel1["source"] in ("live", "cached-live"):
+        tel1["trend_min_per_hr"] = observed_trend(d1.get("route") or [], i1)
+        tel1["emp"] = emp
+    tel1["hist"] = hist1
 
-    conf = min(confidence(res["last_seen_age_sec"]), d_info["confidence_cap"])
-    if not live1:
-        notes.append("leg1 is not live yet (future run): delay predicted from history, so confidence is capped")
+    # ---- leg 2 telemetry (departure side)
+    gone = status_of(s2) == "departed"
+    d2_delay = safe_float(s2.get("delayDeparture"))
+    if d2_delay is None and d2.get("isLive"):
+        d2_delay = safe_float(d2.get("delayMinutes"))
+    if gone:
+        tel2 = {"departed": True, "delay_min": observed_delay(s2, "departure") or 0.0}
+    elif d2.get("isLive") and d2_delay is not None:
+        tel2 = {"source": "live", "delay_min": max(d2_delay, 0.0), "last_seen_at": d2.get("lastUpdatedAt"),
+                "trend_min_per_hr": observed_trend(d2.get("route") or [], i2)}
+        tel2["hist"] = build_history(key, leg2, d2, station, i2, "departure", now, notes, history2, "leg2")
+    else:
+        h2 = build_history(key, leg2, d2, station, i2, "departure", now, notes, history2, "leg2")
+        tel2 = {"source": "history" if h2.get("meet") is not None else "none", "delay_min": 0.0,
+                "last_seen_at": None, "hist": h2}
+
+    # ---- platforms & weather
+    p1, p2 = norm_platform(s1.get("platform")), norm_platform(s2.get("platform"))
+    xw, xs, pnote = platform_walk_adjustment(p1, p2)
+    notes += [pnote] if pnote else []
+    lat, lon = station_coords(key, station, s1, notes, coords_override)
+    weather = {"visibility_m": None}
+    if tel1["source"] != "observed" and lat is not None:
+        try:
+            weather = fetch_visibility(lat, lon, s_arr + timedelta(minutes=max(tel1["delay_min"], 0.0)),
+                                       now=now, hourly_data=weather_hourly)
+            if weather.get("visibility_inferred"):
+                notes.append(f"visibility inferred from weather code {weather.get('weather_code')}")
+        except ApiError as e:
+            notes.append(f"weather unavailable ({e}); no fog adjustment")
+
+    trip = {"leg1_train": leg1, "leg2_train": leg2, "transfer_station": station,
+            "leg1_sched_arrival": de.iso(s_arr), "leg2_departure": de.iso(s_dep),
+            "platform_transfer_min": float(transfer_min) + xw, "platform_variance_min": float(variance_min) + xs}
+    res = de.evaluate(trip, tel1, tel2, weather, now, prev_state=prev_state, params=params)
+
+    # ---- exceptions override the numbers
+    reason = None
+    for tag, ex, tr in (("leg1", ex1, leg1), ("leg2", ex2, leg2)):
+        if "CANCELLED" in ex or status_of(s1 if tag == "leg1" else s2) in ("cancelled", "canceled"):
+            res.update(state=de.MISSED, catch_probability=0.0, score=0, margin_min=None)
+            reason = f"{tag} train {tr} is CANCELLED"
+    if not reason and (ex1 | ex2) and res["state"] in (de.SAFE, de.WATCH):
+        if any(t.startswith("DIVERT") for t in ex1 | ex2):
+            res["state"] = de.AT_RISK
+        else:
+            res["state"] = de.WATCH
+        notes.append("verdict lowered because of a railway exception (cancel/divert/reschedule); verify at the station")
+
+    # ---- backups
+    target = (dest or ((d2.get("train") or {}).get("destination") or {}).get("code") or "").upper()
+    backups, meta = [], {"dest": target, "skipped": True}
+    if not target and (res["catch_probability"] < 0.9 or res["state"] != de.SAFE):
+        notes.append("no destination known for backup search; pass dest=/--dest")
+    elif res["catch_probability"] < 0.9 or res["state"] != de.SAFE:
+        leg1_dead = "CANCELLED" in ex1
+        A = res["model_a"]
+        if leg1_dead:
+            A = {"mu": 0, "se": 0.0, "sl": 0.0, "tail": 0.0, "tail_mean": 60, "floor": None}
+            notes.append("leg1 cancelled: backups assume you can reach the station by their departure")
+        earliest = max(now, s_arr - timedelta(hours=1))
+        latest = max(de.parse_ts(res["eta_p50"]), s_dep) + timedelta(hours=MAX_BACKUP_WINDOW_HR)
+        backups, meta = fetch_backups(key, station, target, leg2, s_arr, A, earliest, latest,
+                                      res["walk_min"], res["walk_sd"], notes)
+        meta["skipped"] = False
+
+    conf = min(1.0 if res["already_arrived"] else de.confidence_from_age(res["last_seen_age_sec"]), conf_cap)
+    if res["components"]["past_runs_used"] == 0 and tel1["source"] in ("live", "cached-live"):
+        conf = min(conf, 0.95)
+    if ex1 | ex2:
+        conf = min(conf, 0.5)
 
     return {
-        "score": margin_to_score(res["margin_min"]),
-        "verdict": res["state"],
-        "margin_min": res["margin_min"],
-        "confidence": conf,
-        "predicted_arrival": res["predicted_arrival"],
-        "leg1": {
-            "train": leg1,
-            "name": d1.get("trainName"),
-            "run_start_date": d1.get("startDate"),
-            "scheduled_arrival": de.iso(sched_arr),
-            "delay_min": delay,
-            "delay_source": delay_src,
-            "platform": p1,
-            "last_updated": last_seen,
-            "feed_age_sec": res["last_seen_age_sec"],
-        },
-        "leg2": {
-            "train": leg2,
-            "name": d2.get("trainName"),
-            "run_start_date": d2.get("startDate"),
-            "scheduled_departure": de.iso(sched_dep_t),
-            "effective_departure": de.iso(eff_dep),
-            "delay_credit_min": round(delay2, 1),
-            "platform": p2,
-        },
-        "history": hist_info,
+        "score": res["score"], "catch_probability": res["catch_probability"], "verdict": res["state"],
+        "reason": reason, "margin_min": res["margin_min"], "confidence": round(conf, 2),
+        "eta_p50": res["eta_p50"], "eta_p90": res["eta_p90"], "predicted_arrival": res["eta_p50"],
+        "already_arrived": res["already_arrived"], "is_stale": res["is_stale"],
+        "pair_check": pair_info,
+        "leg1": {"train": leg1, "name": d1.get("trainName"), "run_start_date": d1.get("startDate"),
+                 "scheduled_arrival": de.iso(s_arr), "delay_min": tel1["delay_min"], "delay_source": tel1["source"],
+                 "live_delay_min": tel1["delay_min"] if tel1["source"] in ("observed", "live", "cached-live") else None,
+                 "typical_delay_min": hist1.get("meet"),
+                 "trend_min_per_hr": tel1.get("trend_min_per_hr"), "platform": p1,
+                 "last_updated": tel1["last_seen_at"], "feed_age_sec": res["last_seen_age_sec"]},
+        "leg2": {"train": leg2, "name": d2.get("trainName"), "run_start_date": d2.get("startDate"),
+                 "scheduled_departure": de.iso(s_dep), "predicted_departure": res["predicted_departure"],
+                 "delay_min": tel2.get("delay_min"), "delay_source": tel2.get("source", "departed"),
+                 "live_delay_min": tel2.get("delay_min") if tel2.get("source", "departed") in ("live", "departed") else None,
+                 "typical_delay_min": (tel2.get("hist") or {}).get("meet"),
+                 "departed": gone, "platform": p2},
+        "history": {k: v for k, v in hist1.items() if k != "samples"} | {"samples": len(hist1.get("samples") or []),
+                                                                         "fitted_from_runs": res["components"]["past_runs_used"]},
         "weather": {**weather, "lat": lat, "lon": lon},
         "breakdown": res["components"],
-        "fallback": fallback,
-        "fallbacks": backups,
-        "backup_meta": backup_meta,
-        "warnings": warnings,
-        "notes": notes,
+        "fallback": backups[0] if backups else None, "fallbacks": backups, "backup_meta": meta,
+        "warnings": warnings, "notes": notes,
+        "pin": {"leg1_date": d1.get("startDate"), "leg2_date": d2.get("startDate")},
+        "next_last_known": nlk,
+        "cache": {"past_runs": runs, "history1": hist1.get("meet") is not None},
+        "engine_inputs": {"trip": trip, "leg1": tel1, "leg2": tel2, "weather": weather, "now": de.iso(now)},
     }
 
 
-# ---------------------------------------------------------------- output
+# ================================================================ output
 def pretty(r, leg1, leg2, station):
-    if r.get("margin_min") is None:
-        lines = [
-            f"{leg1} -> {leg2} @ {station}",
-            f"SCORE   0/100 [....................]  {r.get('verdict') or de.MISSED} - {r.get('reason', 'unavailable')}",
-        ]
-        lines += [f"WARNING: {x}" for x in r.get("warnings") or []]
-        lines += [f"note: {x}" for x in r.get("notes") or []]
-        return "\n".join(lines)
-
-    b, l1, l2, h, w = r["breakdown"], r["leg1"], r["leg2"], r["history"], r["weather"]
+    med = de.minutes_between(de.parse_ts(r['leg1']['scheduled_arrival']), de.parse_ts(r['eta_p50']))
+    l1, l2, b = r["leg1"], r["leg2"], r["breakdown"]
     bar = "#" * (r["score"] // 5) + "." * (20 - r["score"] // 5)
-    L = [
-        f"{leg1} {l1['name'] or ''} -> {leg2} {l2['name'] or ''} @ {station}",
-        f"SCORE {r['score']:>3}/100 [{bar}]  {r['verdict']}  (confidence {r['confidence']:.2f})",
-        f"margin {r['margin_min']} min | predicted arrival {fmt_both(r['predicted_arrival'])}",
-        f"leg1 run started {l1['run_start_date']}, leg2 run started {l2['run_start_date']}",
-        f"leg2 departs {fmt_both(l2['effective_departure'])}",
-        f"leg1 delay {l1['delay_min']} min ({l1['delay_source']}), feed age {l1['feed_age_sec']}s",
-        "history: "
-        + (
-            f"avg delay at station {h['avg_delay_at_station']} min, typical recovery "
-            f"{h['typical_recovery_min']} / drift {h['typical_drift_min']}, punctuality {h['punctuality_pct']}%"
-            if h.get("available")
-            else "n/a"
-        ),
-        f"weather: visibility {w['visibility_m']} m (code {w.get('weather_code')})",
-        f"adjustments: recovery -{b['recovery_credit_min']}  fog +{b['fog_penalty_min']}  "
-        f"stale +{b['staleness_buffer_min']}  (need {b['required_transfer_min']} min to transfer)",
-    ]
-
-    backups = r.get("fallbacks") or []
-    bm = r.get("backup_meta") or {}
-    if backups:
-        L.append("backups:")
-        for fb in backups:
-            L.append(
-                f"  - {fb['name']} ({fb['train_no']}) -> {fb.get('to') or ''} | "
-                f"dep {fmt_both(fb['departure'])} | margin {fb['margin_min']} min"
-            )
-    elif bm.get("skipped"):
-        L.append("backups: not needed (margin above watch threshold)")
-    else:
-        L.append(
-            f"backups: none within {bm.get('window_hr', MAX_BACKUP_WINDOW_HR)}h "
-            f"(checked {station} -> {bm.get('dest') or '?'}, {bm.get('raw_trains_seen', 0)} trains seen)"
-        )
-
-    L += [f"WARNING: {x}" for x in r["warnings"]] + [f"note: {x}" for x in r["notes"]]
-    return "\n".join(L)
+    out = [f"{leg1} {l1['name'] or ''} -> {leg2} {l2['name'] or ''} @ {station}",
+           f"CHANCE {r['score']:>3}% [{bar}]  {r['verdict']}  (data confidence {r['confidence']:.2f})"]
+    if r["reason"]:
+        out.append(r["reason"])
+    if r["margin_min"] is not None:
+        tr = l1.get("trend_min_per_hr")
+        out += [f"expected spare time {r['margin_min']} min after {b['required_transfer_min']:g} min to change",
+                f"leg1 arrives ~{fmt_both(r['eta_p50'])} (bad case {fmt_both(r['eta_p90'])})",
+                (f"leg1 LIVE delay {l1['live_delay_min']:g} min ({l1['delay_source']}"
+                 f"{', trend %+.1f min/h' % tr if tr is not None else ''}, feed age "
+                 f"{l1['feed_age_sec'] if l1['feed_age_sec'] is not None else 'n/a'}s) -> most likely ~{med:.0f} min late at {station}"
+                 if l1["live_delay_min"] is not None else
+                 f"leg1 NO LIVE DELAY - using typical delay at {station} from past runs: "
+                 f"{l1['typical_delay_min'] if l1['typical_delay_min'] is not None else 'unknown'} min -> most likely ~{med:.0f} min late"),
+                (f"leg2 {'DEPARTED' if l2['departed'] else 'leaves ~' + fmt_both(l2['predicted_departure'])}"
+                 f" ({'live delay %g min' % l2['live_delay_min'] if l2['live_delay_min'] is not None else 'no live delay; assuming typical ' + str(l2['typical_delay_min'] if l2['typical_delay_min'] is not None else 0) + ' min'})"),
+                f"runs on: leg1 {','.join(r['pair_check']['leg1_runs_on'] or ['?'])} | leg2 {','.join(r['pair_check']['leg2_runs_on'] or ['?'])} "
+                f"| scheduled gap {r['pair_check']['scheduled_gap_min']} min",
+                f"fog +{b['fog_penalty_min']} min (visibility {r['weather'].get('visibility_m')} m) | "
+                f"uncertainty -{b['uncertainty_early_min']}/+{b['uncertainty_late_min']} min | "
+                f"{b['past_runs_used']} past runs fitted"]
+    for fb in r["fallbacks"]:
+        out.append(f"backup: {fb['name']} ({fb['train_no']}) [{fb['feasibility']}] dep {fmt_both(fb['departure'])}"
+                   f"{' arr ' + fmt_both(fb['arrival']) if fb.get('arrival') else ''} | chance {round(fb['probability'] * 100)}%")
+    if not r["fallbacks"] and not r["backup_meta"].get("skipped"):
+        out.append("backups: none found")
+    out += [f"WARNING: {x}" for x in r["warnings"]] + [f"note: {x}" for x in r["notes"] if x]
+    out.append(f"pin these runs for monitoring: --leg1-date {r['pin']['leg1_date']} --leg2-date {r['pin']['leg2_date']}")
+    return "\n".join(out)
 
 
 def suggest(station, key, limit=60):
-    """List trains halting at a station with timetable times -> pick real leg1/leg2 pairs."""
     data = rr(f"/stations/{station.upper()}/trains", key)
-    rows = []
-    for t in data.get("trains", []):
-        st = t.get("stop") or {}
-        if st.get("isHalt") is False:
-            continue
-        rows.append((
-            st.get("arrival") or "--:--",
-            st.get("departure") or "--:--",
-            t["train"]["number"],
-            t["train"].get("name", ""),
-            (t["train"].get("destination") or {}).get("code", ""),
-        ))
+    rows = [((t.get("stop") or {}).get("arrival") or "--:--", (t.get("stop") or {}).get("departure") or "--:--",
+             t["train"]["number"], t["train"].get("name", ""), (t["train"].get("destination") or {}).get("code", ""))
+            for t in data.get("trains", []) if (t.get("stop") or {}).get("isHalt") is not False]
     rows.sort()
-    print(f"Trains halting at {data['station'].get('name', station)} ({station.upper()}): {len(rows)} (showing {min(limit, len(rows))})")
-    print("ARR    DEP    NUMBER  TO     NAME")
+    print(f"Trains halting at {station.upper()}: {len(rows)} (showing {min(limit, len(rows))})\nARR    DEP    NUMBER  TO     NAME")
     for a, d, n, name, dest in rows[:limit]:
         print(f"{a:<6} {d:<6} {n:<7} {dest:<6} {name}")
-    print("\nPick leg1 with an ARR time, and leg2 with a DEP time 20-120 min later, then run:")
-    print(f"  python live_score.py <leg1> <leg2> {station.upper()}")
 
 
 def main():
     p = argparse.ArgumentParser(description="Fog Mode live connection scorer")
-    p.add_argument("leg1", nargs="?")
-    p.add_argument("leg2", nargs="?")
-    p.add_argument("station", nargs="?")
-    p.add_argument("--dest", help="target destination station code for backup train search (default: leg2 destination)")
-    p.add_argument("--suggest", metavar="STATION", help="list trains halting at a station (to pick a pair)")
-    p.add_argument("--leg1-date", help="journey START date YYYY-MM-DD (default: current run)")
-    p.add_argument("--leg2-date", help="journey START date YYYY-MM-DD (default: auto-pick run after leg1)")
-    p.add_argument("--transfer", type=float, default=10)
-    p.add_argument("--variance", type=float, default=3)
-    p.add_argument("--watch-margin", type=float, default=25)
+    p.add_argument("leg1", nargs="?"); p.add_argument("leg2", nargs="?"); p.add_argument("station", nargs="?")
+    p.add_argument("--dest", help="final destination: must be on leg2 after the station"); p.add_argument("--origin", help="where you board leg1: must be on leg1 before the station"); p.add_argument("--lenient", action="store_true", help="warn instead of failing on a bad pair"); p.add_argument("--suggest", metavar="STATION")
+    p.add_argument("--leg1-date"); p.add_argument("--leg2-date")
+    p.add_argument("--transfer", type=float, default=10.0); p.add_argument("--variance", type=float, default=3.0)
+    p.add_argument("--max-gap-hr", type=float, default=12.0, help="refuse pairs whose scheduled gap is longer")
+    p.add_argument("--samples", type=int, default=0, help="past runs to learn from (1 API call each)")
+    p.add_argument("--params", help="JSON written by calibrate.py fit")
+    p.add_argument("--log", help="append engine inputs to this .jsonl (for calibrate.py)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
-    if a.suggest:
-        try:
-            return suggest(a.suggest, load_key())
-        except ApiError as e:
-            raise SystemExit(f"error: {e}")
-    if not (a.leg1 and a.leg2 and a.station):
-        p.error("need: leg1 leg2 station  (or --suggest STATION)")
     try:
-        r = live_connection_score(
-            a.leg1,
-            a.leg2,
-            a.station,
-            dest=a.dest,
-            leg1_date=a.leg1_date,
-            leg2_date=a.leg2_date,
-            transfer_min=a.transfer,
-            variance_min=a.variance,
-            watch_margin_min=a.watch_margin,
-        )
+        if a.suggest:
+            return suggest(a.suggest, load_key())
+        if not (a.leg1 and a.leg2 and a.station):
+            p.error("need: leg1 leg2 station  (or --suggest STATION)")
+        r = live_connection_score(a.leg1, a.leg2, a.station, dest=a.dest, leg1_date=a.leg1_date,
+                                  leg2_date=a.leg2_date, transfer_min=a.transfer, variance_min=a.variance,
+                                  sample_days=a.samples, max_gap_hr=a.max_gap_hr, origin=a.origin, strict=not a.lenient,
+                                  params=json.loads(Path(a.params).read_text()) if a.params else None)
     except ApiError as e:
         raise SystemExit(f"error: {e}")
-    print(json.dumps(r, indent=2) if a.json else pretty(r, a.leg1, a.leg2, a.station))
+    if a.log:
+        with open(a.log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"leg1": a.leg1, "leg2": a.leg2, "station": a.station.upper(), "pin": r["pin"],
+                                "probability": r["catch_probability"], "inputs": r["engine_inputs"],
+                                "made": None}) + "\n")
+    out = {k: v for k, v in r.items() if k != "cache"} if not a.json else r
+    print(json.dumps(out, indent=2, default=str) if a.json else pretty(r, a.leg1, a.leg2, a.station))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,288 @@
+"""Run: python -m pytest -q test_engine.py   (or: python test_engine.py)"""
+from datetime import datetime, timedelta, timezone
+import decision_engine as de
+import live_score as ls
+
+IST = ls.IST
+NOW = datetime(2026, 12, 18, 10, 0, tzinfo=IST)
+T = lambda h, m=0, day=18: datetime(2026, 12, day, h, m, tzinfo=IST).isoformat()
+
+
+def trip(gap=60, walk=10, sd=3):
+    a = NOW + timedelta(minutes=60)
+    return {"leg1_train": "A", "leg2_train": "B", "transfer_station": "BPL",
+            "leg1_sched_arrival": de.iso(a), "leg2_departure": de.iso(a + timedelta(minutes=gap)),
+            "platform_transfer_min": walk, "platform_variance_min": sd}
+
+
+def L1(delay, src="live", age=30, **k):
+    return {"source": src, "delay_min": delay, "last_seen_at": de.iso(NOW - timedelta(seconds=age)), **k}
+
+
+def run(delay, gap=60, vis=None, leg2=None, **k):
+    w = {"visibility_m": vis} if vis is not None else {}
+    return de.evaluate(trip(gap), L1(delay, **k), leg2 or {"source": "none", "delay_min": 0}, w, NOW)
+
+
+def test_probability_monotone_in_delay():
+    ps = [run(d)["catch_probability"] for d in (0, 15, 30, 45, 60, 90)]
+    assert ps == sorted(ps, reverse=True) and ps[0] > 0.9 and ps[-1] < 0.3, ps
+
+
+def test_more_slack_is_safer():
+    assert run(20, gap=90)["catch_probability"] > run(20, gap=40)["catch_probability"]
+
+
+def test_fog_hurts_and_is_smooth():
+    clear, fog = run(10, vis=3000), run(10, vis=150)
+    assert fog["catch_probability"] < clear["catch_probability"] - 0.05
+    a, b = run(10, vis=999)["catch_probability"], run(10, vis=1001)["catch_probability"]
+    assert abs(a - b) < 0.01                         # no cliff at 1000 m
+
+
+def test_stale_feed_widens_and_flags():
+    fresh, old = run(10, age=30), run(10, age=1200)
+    assert old["catch_probability"] <= fresh["catch_probability"]
+    assert old["state"] in (de.STALE, de.AT_RISK, de.MISSED)
+
+
+def test_observed_arrival_is_exact_and_ignores_fog_and_age():
+    early = run(20, src="observed", age=5000, vis=100)       # arrived 20 min late, 60 min gap
+    assert early["catch_probability"] > 0.99 and early["state"] == de.SAFE
+    late = run(55, src="observed", age=5000, vis=100)        # arrived 55 late: 5 min left < 10 walk
+    assert late["catch_probability"] < 0.1
+
+
+def test_leg2_departed_without_leg1_is_missed():
+    r = run(30, leg2={"departed": True, "delay_min": 0.0})
+    assert r["state"] == de.MISSED and r["catch_probability"] == 0
+
+
+def test_leg2_late_helps_but_does_not_certify():
+    base = run(50)["catch_probability"]
+    late2 = run(50, leg2={"source": "live", "delay_min": 30, "last_seen_at": de.iso(NOW)})["catch_probability"]
+    assert base < late2 < 1
+
+
+def test_overdue_leg1_uses_truncation():
+    # scheduled 60 min from now is not overdue; make it overdue: sched arrival 30 min ago, still not seen
+    t = trip(60)
+    a = NOW - timedelta(minutes=30)
+    t["leg1_sched_arrival"], t["leg2_departure"] = de.iso(a), de.iso(a + timedelta(minutes=60))
+    r = de.evaluate(t, L1(25), {"source": "none", "delay_min": 0}, {}, NOW)
+    assert 0 < r["catch_probability"] < 1 and r["model_a"]["floor"] == 30.0
+
+
+def test_history_prior_is_capped_below_safe():
+    r = de.evaluate(trip(), {"source": "none", "delay_min": 0, "last_seen_at": None},
+                    {"source": "none", "delay_min": 0}, {}, NOW)
+    assert r["state"] != de.SAFE
+
+
+def test_trend_matters():
+    worse = run(20, trend_min_per_hr=15)["catch_probability"]
+    better = run(20, trend_min_per_hr=-10)["catch_probability"]
+    assert better > worse
+
+
+def test_empirical_fit_pulls_estimate():
+    emp = {"mu": 55, "se": 6, "sl": 10, "n": 20}
+    assert run(10, emp=emp)["catch_probability"] < run(10)["catch_probability"]
+
+
+def test_history_no_double_count():
+    # history-only train: avg 30 -> expected arrival delay close to 30, not reduced by any 'recovery'
+    r = de.evaluate(trip(), {"source": "history", "delay_min": 30, "last_seen_at": None,
+                             "hist": {"meet": 30.0}}, {"source": "none", "delay_min": 0}, {}, NOW)
+    assert 28 <= r["components"]["expected_arrival_delay_min"] <= 45
+
+
+# ---------------- gate
+def test_gate_margin_zero_is_not_falsy():
+    st = {"last_alert_state": de.AT_RISK, "last_alert_at": de.iso(NOW - timedelta(hours=1)),
+          "last_alert_margin": 0.0, "alert_active": True, "pending_state": de.AT_RISK, "pending_count": 5,
+          "bad_streak": 5}
+    ok, why, _ = de.gate(de.AT_RISK, -12.0, 30, st, NOW)
+    assert ok and why == "margin_dropped"
+
+
+def test_gate_flapping_still_alerts_and_recovers():
+    st, fired = None, []
+    for i, s in enumerate([de.STALE, de.AT_RISK, de.STALE, de.AT_RISK, de.SAFE, de.WATCH, de.SAFE, de.SAFE]):
+        ok, why, st = de.gate(s, 5.0, 120, st, NOW + timedelta(minutes=20 * i))
+        fired.append((s, why) if ok else None)
+    assert any(f and f[1] == "escalation" for f in fired) and any(f and f[1] == "recovered" for f in fired)
+
+
+# ---------------- live_score with a fake RailRadar
+def stop(code, sched_arr=None, sched_dep=None, status="upcoming", **k):
+    s = {"stationCode": code, "isHalt": True, "status": status, **k}
+    if sched_arr: s["scheduledArrival"] = sched_arr
+    if sched_dep: s["scheduledDeparture"] = sched_dep
+    return s
+
+
+def fake_world(delay1=20, leg2_status="upcoming", leg2_delay=None, exc2=None, leg1_status="upcoming"):
+    arr = T(11, 0)
+    l1 = {"trainNumber": "12002", "trainName": "Shatabdi", "train": {"runDays": ["fri", "sat"],
+          "source": {"code": "NDLS"}}, "startDate": "2026-12-18", "isLive": True,
+          "lastUpdatedAt": NOW.isoformat(), "delayMinutes": delay1, "exceptions": [], "status": "running",
+          "route": [stop("NDLS", sched_dep=T(6), status="departed", actualDeparture=T(6, 5), delayDeparture=5,
+                         provenance="observed"),
+                    stop("JHS", T(8, 30), T(8, 35), "departed", actualDeparture=T(8, 47), delayDeparture=12,
+                         actualArrival=T(8, 42), delayArrival=12, provenance="observed"),
+                    stop("GWL", T(9, 20), T(9, 22), "departed", actualDeparture=T(9, 40), delayDeparture=18,
+                         actualArrival=T(9, 38), delayArrival=18, provenance="observed"),
+                    stop("BPL", arr, T(11, 5), leg1_status, platform="1", lat=23.26, lng=77.41)]}
+    if leg1_status == "arrived":
+        l1["route"][-1].update(actualArrival=T(11, 20), delayArrival=20, provenance="observed")
+    l2 = {"trainNumber": "12919", "trainName": "Malwa", "startDate": "2026-12-18", "isLive": True,
+          "lastUpdatedAt": NOW.isoformat(), "delayMinutes": leg2_delay or 0, "exceptions": exc2 or [],
+          "status": "running",
+          "train": {"destination": {"code": "PUNE"}, "runDays": ["fri", "sun"]},
+          "route": [stop("BPL", T(11, 55), T(12, 0), leg2_status, platform="1", departureDay=1,
+                         delayDeparture=leg2_delay, actualDeparture=T(12, 0) if leg2_status == "departed" else None)]}
+    delay = {"summary": {"punctualityPercentage": 30.0},
+             "route": [{"stationCode": "GWL", "arrivalDelayMinutes": 15, "departureDelayMinutes": 16},
+                       {"stationCode": "BPL", "arrivalDelayMinutes": 22, "departureDelayMinutes": 22}]}
+    return l1, l2, delay
+
+
+def patch(world, past=None):
+    l1, l2, delay = world
+
+    def fake_rr(path, key, **p):
+        if path.endswith("/live"):
+            tr = path.split("/")[2]
+            if p.get("date") and p["date"] != "2026-12-18":
+                if past is not None and tr == "12002":
+                    return past(p["date"])
+                raise ls.ApiError("HTTP 422 TRAIN_NOT_RUNNING")
+            return l1 if tr == "12002" else l2
+        if path.endswith("/delay"):
+            return delay
+        if "/between/" in path:
+            return {"trains": [{"train": {"number": "12155", "name": "Bpl Exp"},
+                                "from": {"departure": "12:30"}, "to": {"arrival": "17:00"}},
+                               {"train": {"number": "12919", "name": "Malwa"}, "from": {"departure": "12:00"}}]}
+        raise ls.ApiError("unexpected " + path)
+    ls.rr = fake_rr
+    ls.fetch_visibility = lambda *a, **k: {"visibility_m": 800.0, "approach_min_visibility_m": 600.0, "weather_code": 45}
+
+
+def score(world, **k):
+    patch(world, k.pop("past", None))
+    return ls.live_connection_score("12002", "12919", "BPL", api_key="x", now=NOW, **k)
+
+
+def test_live_pipeline_reports_real_numbers():
+    r = score(fake_world())
+    assert 0 <= r["score"] <= 99 and r["leg1"]["trend_min_per_hr"] is not None
+    assert r["pin"] == {"leg1_date": "2026-12-18", "leg2_date": "2026-12-18"}
+    assert r["breakdown"]["fog_penalty_min"] > 0
+
+
+def test_leg2_cancelled_is_missed_with_backups():
+    r = score(fake_world(exc2=[{"type": "CANCELLED", "message": "cancelled"}]))
+    assert r["verdict"] == de.MISSED and r["score"] == 0 and r["fallbacks"]
+
+
+def test_pinned_leg1_that_already_arrived_is_not_missed():
+    r = score(fake_world(leg1_status="arrived"), leg1_date="2026-12-18", leg2_date="2026-12-18")
+    assert r["leg1"]["delay_source"] == "observed" and r["verdict"] != de.MISSED
+
+
+def test_booked_leg2_already_gone_is_missed_not_swapped():
+    r = score(fake_world(leg2_status="departed", delay1=40))
+    assert r["verdict"] == de.MISSED and r["leg2"]["departed"] is True
+
+
+def test_exception_on_leg1_lowers_verdict():
+    w = fake_world(delay1=0)
+    w[0]["exceptions"] = [{"type": "RESCHEDULED", "message": "x"}]
+    r = score(w)
+    assert r["verdict"] in (de.WATCH, de.AT_RISK, de.STALE, de.MISSED) and r["confidence"] <= 0.5
+
+
+def test_past_runs_are_used():
+    def past(date):
+        i = int(date[-2:])
+        d = (i * 7) % 30
+        return {"route": [stop("GWL", T(9, 20), T(9, 22), "departed", delayDeparture=d, delayArrival=d,
+                               actualDeparture=T(9, 22), actualArrival=T(9, 20), provenance="observed"),
+                          stop("BPL", T(11), T(11, 5), "departed", delayArrival=d + 8, delayDeparture=d + 8,
+                               actualArrival=T(11), actualDeparture=T(11, 5), provenance="observed")]}
+    # fix actual stamps so observed_delay uses delay fields
+    def past2(date):
+        p = past(date)
+        for s in p["route"]:
+            s.pop("actualDeparture"); s.pop("actualArrival")
+        return p
+    r = score(fake_world(), past=past2, sample_days=14)
+    assert r["history"]["fitted_from_runs"] >= 8, r["history"]
+
+
+def test_unrealistic_pair_is_rejected():
+    patch(fake_world())
+    try:
+        ls.live_connection_score("12002", "12919", "BPL", api_key="x", now=NOW, max_gap_hr=0.5)
+        assert False, "should have raised"
+    except ls.ApiError as e:
+        assert "not a real connection" in str(e)
+
+
+def test_history_only_never_safe():
+    r = de.evaluate(trip(gap=300), {"source": "history", "delay_min": 5, "last_seen_at": None,
+                    "hist": {"meet": 5.0}}, {"source": "none", "delay_min": 0}, {}, NOW)
+    assert r["catch_probability"] > 0.9 and r["state"] == de.WATCH
+
+
+def expect_error(fragment, **kw):
+    patch(fake_world())
+    try:
+        ls.live_connection_score("12002", "12919", "BPL", api_key="x", now=NOW, **kw)
+        assert False, "should have raised"
+    except ls.ApiError as e:
+        assert fragment in str(e), str(e)
+
+
+def test_pair_wrong_origin_rejected():
+    expect_error("does not halt at XYZ before BPL", origin="XYZ")
+
+
+def test_pair_wrong_dest_rejected_but_lenient_warns():
+    expect_error("does not halt at ABC after BPL", dest="ABC")
+    r = score(fake_world(), dest="ABC", strict=False)
+    assert any("ABC" in w for w in r["warnings"])
+
+
+def test_run_day_mismatch_rejected():
+    w = fake_world(); w[1]["train"]["runDays"] = ["mon"]
+    patch(w)
+    try:
+        ls.live_connection_score("12002", "12919", "BPL", api_key="x", now=NOW)
+        assert False
+    except ls.ApiError as e:
+        assert "runs only on mon" in str(e)
+
+
+def test_labels_distinguish_live_from_typical():
+    r = score(fake_world())
+    assert r["leg1"]["live_delay_min"] == 20 and r["pair_check"]["leg1_runs_on"] == ["fri", "sat"]
+    w = fake_world(); w[0]["isLive"] = False
+    r = score(w)
+    assert r["leg1"]["live_delay_min"] is None and r["leg1"]["typical_delay_min"] == 22.0
+    assert any("NO live delay" in n for n in r["notes"])
+    assert "NO LIVE DELAY" in ls.pretty(r, "12002", "12919", "BPL")
+
+
+if __name__ == "__main__":
+    import sys
+    fails = 0
+    for n, f in list(globals().items()):
+        if n.startswith("test_"):
+            try:
+                f(); print("ok  ", n)
+            except Exception as e:
+                fails += 1; print("FAIL", n, repr(e))
+    sys.exit(1 if fails else 0)
