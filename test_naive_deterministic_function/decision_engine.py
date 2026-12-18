@@ -30,7 +30,8 @@ PARAMS = {
     "trend_weight": 0.4, "trend_max_hr": 3.0,
     "live_decay_hr": 8.0,      # beyond this, live delay says little -> lean on history
     "emp_prior_n": 10.0,       # pseudo-count when blending empirical fit with the parametric model
-    "leg2_hist_weight": 0.7,   # trust in leg-2's average delay when it is not live
+    "leg2_hist_weight": 0.5,   # trust in leg-2's average delay when it is not live
+    "fusion_infl": 0.3,        # variance inflation per extra evidence source (errors are correlated)
 }
 # (sigma_late const, per sqrt(hr), sigma_early const, per sqrt(hr), cap_late, cap_early)
 _SIG = {"arrival": (2.5, 6.0, 1.5, 3.0, 45.0, 25.0), "departure": (3.0, 6.0, 2.0, 3.0, 45.0, 25.0)}
@@ -73,46 +74,74 @@ def fog_penalty_min(v, exposure_hr=1.0, cap=40.0):
 
 
 # ---------- delay distributions ----------
+def _clamp(v, lo, hi): return max(lo, min(hi, v))
+
+
 def _median_offset(se, sl, tail, tm):
     """How far the MEDIAN sits above the MODE for this skewed shape (shape is shift-invariant)."""
     return quantile({"mu": 0.0, "se": se, "sl": sl, "tail": tail, "tail_mean": tm}, 0.5)
 
 
 def _mean_to_median(mean, se, sl, tail, tm):
-    """An average delay is a MEAN; skew and the tail pull the mean above the median. Convert."""
+    """An average delay is a MEAN; skew and the tail pull it above the median. Convert."""
     mode = mean - math.sqrt(2 / math.pi) * (sl - se) - tail * tm
     return mode + _median_offset(se, sl, tail, tm)
 
 
+def fuse(estimates, infl=0.3, floor=2.0):
+    """Precision-weighted (inverse-variance) fusion of independent-ish delay estimates.
+    estimate = (name, median_min, sigma_min, skew_ratio).  Errors are correlated (same train, same
+    day), so the fused variance is inflated by (1 + infl*(k-1)) instead of trusting 1/sum(w)."""
+    w = [1.0 / max(s, 0.5) ** 2 for _, _, s, _ in estimates]
+    W = sum(w)
+    mu = sum(wi * m for wi, (_, m, _, _) in zip(w, estimates)) / W
+    sigma = max(math.sqrt(1.0 / W) * math.sqrt(1 + infl * (len(estimates) - 1)), floor)
+    kappa = _clamp(sum(wi * r for wi, (_, _, _, r) in zip(w, estimates)) / W, 1.0, 4.0)
+    share = {n: round(wi / W, 2) for wi, (n, _, _, _) in zip(w, estimates)}
+    return mu, sigma * 2 / (1 + kappa), sigma * 2 * kappa / (1 + kappa), share
+
 
 def delay_model(kind, d, hist, now, sched, vis=None, params=None):
-    """kind: 'arrival' | 'departure'.  d = {delay_min, source, last_seen_at, trend_min_per_hr, emp}.
-    hist = {meet, here, rem_frac, sigma, samples}. Returns split-normal(+tail) model."""
+    """kind: 'arrival' | 'departure'.
+    d    = {delay_min, source, last_seen_at, trend_min_per_hr, emp, phys, station}
+    hist = {meet, here, rem_frac, sigma, n, ontime_rate, max_delay, samples}
+    Every evidence source becomes an estimate (median, sigma); they are fused by inverse variance."""
     p = {**PARAMS, **(params or {})}
     hist, src = hist or {}, d.get("source", "live")
     delay = float(d.get("delay_min") or 0.0)
     ls = d.get("last_seen_at")
     age = None if not ls else max((now - parse_ts(ls)).total_seconds(), 0.0)
     base = {"tail": 0.0, "tail_mean": p["tail_mean_min"], "horizon_hr": 0.0, "age_sec": age,
-            "fog_min": 0.0, "source": src, "floor": None, "n_emp": 0, "kind": kind}
+            "fog_min": 0.0, "source": src, "floor": None, "n_emp": 0, "kind": kind, "evidence": {}}
     if src == "observed":
         return {**base, "mu": delay, "se": 0.0, "sl": 0.0}
 
-    # --- history-only distribution (past performance)
+    tm = _clamp(0.8 * float(hist["max_delay"]), 30.0, 90.0) if hist.get("max_delay") else p["tail_mean_min"]
+    est = []
+    # ---- evidence 1: past performance (day-of-week average from the overlay, or own recent runs)
     samples = sorted(hist.get("samples") or [])
     meet = hist.get("meet")
+    has_hist = len(samples) >= 5 or meet is not None
     if len(samples) >= 5:
         q = lambda f: samples[min(int(f * len(samples)), len(samples) - 1)]
-        h_mu, h_se, h_sl = q(0.5), max(q(0.5) - q(0.16), 5.0), max(q(0.84) - q(0.5), 8.0)
+        h_med, h_se, h_sl = q(0.5), max(q(0.5) - q(0.16), 5.0), max(q(0.84) - q(0.5), 8.0)
+        n_h = len(samples)
     elif meet is not None:
-        h_se, h_sl = max(0.4 * float(meet), 8.0), max(0.8 * float(meet), float(hist.get("sigma") or 20.0))
-        h_mu = max(_mean_to_median(float(meet), h_se, h_sl, p["tail_prob"], p["tail_mean_min"]), 0.0)
+        ot = hist.get("ontime_rate")
+        sig = hist.get("sigma") or 20.0
+        if ot is not None:
+            sig = 5.0 + 30.0 * (1.0 - ot)
+        h_se, h_sl = max(0.4 * float(meet), 8.0), max(0.8 * float(meet), sig)
+        h_med = max(_mean_to_median(float(meet), h_se, h_sl, p["tail_prob"], tm), 0.0)
+        n_h = hist.get("n") or 6
     else:
-        h_mu, h_se, h_sl = 0.0, 10.0, 40.0
-        if kind == "departure" and src not in ("live", "cached-live"):   # nothing known: assume on time (cautious)
-            return {**base, "mu": 0.0, "se": 1.0, "sl": 1.0}
+        h_med, h_se, h_sl, n_h = 0.0, 10.0, 40.0, 3
+        if kind == "departure" and src not in ("live", "cached-live"):
+            return {**base, "mu": 0.0, "se": 1.0, "sl": 1.0, "evidence": {"assumed on time": 1.0}}
     if kind == "departure":
-        h_mu *= p["leg2_hist_weight"]
+        h_med *= p["leg2_hist_weight"]
+    infl_n = math.sqrt(1.0 + 1.0 / max(n_h, 1))          # few samples -> wider
+    h_est = ("history", h_med, 0.5 * (h_se + h_sl) * infl_n, h_sl / h_se)
 
     h_exp = max(minutes_between(now, sched + timedelta(minutes=delay)) / 60.0, 0.0)
     exposure = 1.0
@@ -120,48 +149,44 @@ def delay_model(kind, d, hist, now, sched, vis=None, params=None):
         a0, a1, b0, b1, cap_l, cap_e = _SIG[kind]
         live_sl = min(a0 + a1 * math.sqrt(h_exp), cap_l)
         live_se = min(b0 + b1 * math.sqrt(h_exp), cap_e)
+        if age is None or age > 120:                       # ageing reading -> wider
+            extra = staleness_sigma_min(age)
+            live_sl, live_se = live_sl + extra, live_se + extra / 2
         terms = []
         if meet is not None and hist.get("here") is not None:
             terms.append((float(meet) - float(hist["here"])) * float(hist.get("rem_frac", min(h_exp, 1.0)))
                          * p["history_weight"])
         tr = d.get("trend_min_per_hr")
         if tr is not None:
-            terms.append(max(min(float(tr), 25.0), -15.0) * min(h_exp, p["trend_max_hr"]) * p["trend_weight"])
+            terms.append(_clamp(float(tr), -15.0, 25.0) * min(h_exp, p["trend_max_hr"]) * p["trend_weight"])
         change = sum(terms) / len(terms) if terms else 0.0
         if change < 0:
-            change *= fog_recovery_factor(vis)           # fog suppresses recovery
+            change *= fog_recovery_factor(vis)             # fog suppresses recovery
         mu_l = max(delay + change, 0.0)
+        est.append(("live delay", mu_l, 0.5 * (live_se + live_sl), live_sl / live_se))
         emp = d.get("emp")
-        if emp and emp.get("n", 0) >= 8:                 # learned from this train's own past runs
-            w = emp["n"] / (emp["n"] + p["emp_prior_n"])
-            mu_l = (1 - w) * mu_l + w * emp["mu"]
-            live_se = (1 - w) * live_se + w * emp["se"]
-            live_sl = (1 - w) * live_sl + w * emp["sl"]
+        if emp and emp.get("n", 0) >= 8:                   # learned from this train's own past runs
+            est.append(("fitted past runs", emp["mu"], 0.5 * (emp["se"] + emp["sl"]), emp["sl"] / emp["se"]))
             base["n_emp"] = emp["n"]
-        if age is None or age > 120:                      # ageing reading -> wider
-            extra = staleness_sigma_min(age)
-            live_sl, live_se = live_sl + extra, live_se + extra / 2
-        w = math.exp(-h_exp / p["live_decay_hr"])
-        mu = w * mu_l + (1 - w) * h_mu
-        se = w * live_se + (1 - w) * h_se
-        sl = w * live_sl + (1 - w) * h_sl
+        if has_hist:
+            est.append(h_est)
         exposure = min(h_exp, 1.5)
         base["horizon_hr"] = h_exp
-        # a train not yet seen cannot have arrived in the past; a late leg-2 cannot have left
         if age is not None and age < 300 and src == "live":
-            base["floor"] = minutes_between(sched, now)
+            base["floor"] = minutes_between(sched, now)   # not yet seen => cannot have arrived already
     else:
-        mu, se, sl = h_mu, h_se, h_sl
+        est.append(h_est)
         base["horizon_hr"] = h_exp
 
+    mu, se, sl, share = fuse(est, p["fusion_infl"])
     fog = fog_penalty_min(vis, exposure) if kind == "arrival" else 0.0
     sc = p["sigma_scale"]
     se_f, sl_f = se * sc, (sl + 0.5 * fog) * sc
     tail = p["tail_prob"] * min(max(exposure, 0.3), 1.0) * (1.5 if fog > 0 else 1.0)
-    # everything above was built as a MEDIAN estimate; store the distribution's mode
     median = mu + fog + (p["bias_min"] if kind == "arrival" else 0.0) * min(exposure, 1.0)
-    mode = median - _median_offset(se_f, sl_f, tail, p["tail_mean_min"])
-    return {**base, "mu": mode, "se": se_f, "sl": sl_f, "tail": tail, "fog_min": fog}
+    mode = median - _median_offset(se_f, sl_f, tail, tm)    # everything above is a MEDIAN; store the mode
+    return {**base, "mu": mode, "se": se_f, "sl": sl_f, "tail": tail, "tail_mean": tm,
+            "fog_min": fog, "evidence": share}
 
 
 def _cdf(x, m, extra_sd=0.0):
@@ -256,6 +281,11 @@ def evaluate(trip, leg1, leg2, weather, now, *, prev_state=None, params=None):
     prob = p_connect(A, B, gap, walk, walk_sd)
     if leg2.get("departed") and not observed:
         prob = 0.0                       # it has left and the first train has not even arrived
+    br = trip.get("base_rate")
+    if br and not observed and A["source"] in ("history", "none") and br.get("n", 0) >= 5:
+        w = br["n"] / (br["n"] + 10.0)           # no live data: lean on how this connection really did
+        prob = w * float(br["p"]) + (1 - w) * prob
+    prob *= 1.0 - min(max(float(trip.get("disrupt_prob") or 0.0), 0.0), 1.0)   # unannounced cancel/divert risk
     prob = round(prob if observed else min(prob, 0.99), 4)
 
     e_arr = expected(A)
@@ -286,6 +316,7 @@ def evaluate(trip, leg1, leg2, weather, now, *, prev_state=None, params=None):
             "fog_penalty_min": round(A["fog_min"], 1), "visibility_m": v,
             "uncertainty_late_min": round(A["sl"], 1), "uncertainty_early_min": round(A["se"], 1),
             "past_runs_used": A["n_emp"], "required_transfer_min": walk,
+            "evidence_leg1": A["evidence"], "disrupt_prob": round(float(trip.get("disrupt_prob") or 0.0), 3),
         },
         "evaluated_at": iso(now),
     }

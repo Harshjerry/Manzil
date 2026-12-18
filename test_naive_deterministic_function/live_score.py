@@ -35,9 +35,15 @@ class ApiError(Exception):
 
 
 # ================================================================ http
-def http_json(url, headers=None, timeout=8.0, retries=2):
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "fog-mode/0.6",
-                                               **(headers or {})})
+CALLS = {"n": 0}      # RailRadar requests made in this process (watch your plan's quota)
+
+
+def http_json(url, headers=None, timeout=8.0, retries=2, body=None):
+    hdrs = {"Accept": "application/json", "User-Agent": "fog-mode/0.7", **(headers or {})}
+    if body is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                 headers=hdrs, method="GET" if body is None else "POST")
     last = None
     for attempt in range(retries + 1):
         try:
@@ -89,9 +95,20 @@ def load_key():
 def rr(path, key, **params):
     if not key:
         raise ApiError("API key not found: put RAIL_RADAR_API_KEY=your_key in .env")
+    CALLS["n"] += 1
     q = {k: ("true" if v is True else "false" if v is False else v) for k, v in params.items() if v is not None}
     body = http_json(f"{RR_BASE}{path}" + (f"?{urllib.parse.urlencode(q)}" if q else ""),
                      {"Authorization": f"Bearer {key}"})
+    if not body.get("success", True):
+        raise ApiError(str((body.get("error") or {}).get("message", "unknown error")))
+    return body["data"]
+
+
+def rr_post(path, key, payload):
+    if not key:
+        raise ApiError("API key not found: put RAIL_RADAR_API_KEY=your_key in .env")
+    CALLS["n"] += 1
+    body = http_json(f"{RR_BASE}{path}", {"Authorization": f"Bearer {key}"}, body=payload)
     if not body.get("success", True):
         raise ApiError(str((body.get("error") or {}).get("message", "unknown error")))
     return body["data"]
@@ -194,9 +211,9 @@ def fmt_both(ts):
 
 
 # ================================================================ run selection
-def fetch_leg1(key, leg1, station, date, now):
+def fetch_leg1(key, leg1, station, date, now, auth=None):
     """A pinned date is always honoured. Unpinned: prefer a run that has not yet passed the station."""
-    p = dict(haltsOnly=True, includeCoordinates=True)
+    p = dict(haltsOnly=True, includeCoordinates=True, authoritative=True if auth else None)
     d = rr(f"/trains/{leg1}/live", key, date=date, **p)
     if date or "CANCELLED" in exception_types(d):
         return d
@@ -215,11 +232,11 @@ def fetch_leg1(key, leg1, station, date, now):
     return d
 
 
-def fetch_leg2(key, leg2, station, date, leg1_arr):
+def fetch_leg2(key, leg2, station, date, leg1_arr, auth=None):
     """The BOOKED connection = first leg-2 run scheduled to leave at/after leg-1's scheduled arrival.
     It is chosen by the timetable only - never by 'now' or status - so a late or already-departed
     leg-2 can never be silently swapped for tomorrow's train."""
-    p = dict(haltsOnly=True)
+    p = dict(haltsOnly=True, authoritative=True if auth else None)
     if date:
         return rr(f"/trains/{leg2}/live", key, date=date, **p)
     probe = rr(f"/trains/{leg2}/live", key, **p)
@@ -358,8 +375,25 @@ def resolve_leg1(d1, s1, last_known, now, train, max_cache_sec=1800):
 
 
 # ================================================================ past performance
+def anchor_info(d, idx, kind, now):
+    """Last halt already left, and the fraction of the stretch (that halt -> station) still to run."""
+    route = d.get("route") or []
+    ai, anchor = last_observed_halt(route, idx) if idx is not None else (None, None)
+    if anchor is None:
+        return None, None
+    code = str(anchor.get("stationCode", "")).upper()
+    m_ts = route[idx].get("scheduledArrival") if kind == "arrival" else route[idx].get("scheduledDeparture")
+    rem = None
+    if m_ts and anchor.get("scheduledDeparture"):
+        seg = max(de.minutes_between(de.parse_ts(anchor["scheduledDeparture"]), de.parse_ts(m_ts)), 15.0)
+        cur = safe_float(d.get("delayMinutes"), 0.0) or 0.0
+        left = max(de.minutes_between(now, de.parse_ts(m_ts) + timedelta(minutes=max(cur, 0))), 0.0)
+        rem = round(clamp(left / seg, 0.0, 1.0), 2)
+    return code, rem
+
+
 def build_history(key, train, d, station, idx, kind, now, notes, raw=None, tag=""):
-    """RailRadar average-delay profile -> {meet, here, rem_frac, sigma, punctuality}."""
+    """FALLBACK: all-days average from /trains/{n}/delay."""
     try:
         h = raw if raw is not None else rr(f"/trains/{train}/delay", key)
     except ApiError as e:
@@ -371,26 +405,75 @@ def build_history(key, train, d, station, idx, kind, now, notes, raw=None, tag="
     if meet is None:
         notes.append(f"{tag} history has no row for {station}")
         return {}
-    out = {"meet": meet}
     punct = safe_float((h.get("summary") or {}).get("punctualityPercentage"))
-    out["punctuality_pct"] = punct
-    out["sigma"] = max(clamp((100 - punct) * 0.4, 6, 30) if punct is not None else 20.0, 0.6 * meet)
-    route = d.get("route") or []
-    ai, anchor = last_observed_halt(route, idx) if idx is not None else (None, None)
-    if anchor is not None:
-        code = str(anchor.get("stationCode", "")).upper()
+    out = {"meet": meet, "punctuality_pct": punct, "src": "delay-avg",
+           "sigma": max(clamp((100 - punct) * 0.4, 6, 30) if punct is not None else 20.0, 0.6 * meet)}
+    code, rem = anchor_info(d, idx, kind, now)
+    if code:
         here = safe_float(first(rows.get(code), ["departureDelayMinutes", "delayDeparture"]))
         if here is not None:
-            out.update(here=here, anchor=code)
-            a_ts = anchor.get("actualDeparture") or anchor.get("scheduledDeparture")
-            m_ts = (route[idx].get("scheduledArrival") if kind == "arrival" else route[idx].get("scheduledDeparture"))
-            if a_ts and m_ts:
-                seg = max(de.minutes_between(de.parse_ts(anchor["scheduledDeparture"]), de.parse_ts(m_ts)), 15.0) \
-                    if anchor.get("scheduledDeparture") else 180.0
-                cur = safe_float(d.get("delayMinutes"), 0.0) or 0.0
-                rem = max(de.minutes_between(now, de.parse_ts(m_ts) + timedelta(minutes=max(cur, 0))), 0.0)
-                out["rem_frac"] = round(clamp(rem / seg, 0.0, 1.0), 2)
+            out.update(here=here, anchor=code, rem_frac=rem if rem is not None else 1.0)
     return out
+
+
+def fetch_overlay(key, pairs, trains, dates):
+    """ONE call: day-of-week delay stats (with sample counts), cancel/divert rates, live exceptions."""
+    body = {"pairs": [{"train": str(t), "station": st} for t, st in pairs], "trains": [str(t) for t in trains]}
+    if dates:
+        body["dates"] = sorted({str(x) for x in dates if x})
+    return rr_post("/journeys/overlay", key, body)
+
+
+def pick_row(ov, train, station, dow):
+    """Row for (train, station). One row -> use it. Several (per weekday) -> the matching weekday if the
+    encoding is ISO (Mon=1..Sun=7), else the sample-weighted mean (never guess a weekday)."""
+    rows = [r for r in (ov or {}).get("delays") or []
+            if str(r.get("train")) == str(train) and str(r.get("station", "")).upper() == station.upper()]
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    exact = [r for r in rows if r.get("dayOfWeek") == dow]
+    if len(exact) == 1 and len({r.get("dayOfWeek") for r in rows}) == len(rows) and max(
+            r.get("dayOfWeek") or 0 for r in rows) <= 7 and 0 not in {r.get("dayOfWeek") for r in rows}:
+        return exact[0]
+    tot = sum(safe_float(r.get("samples"), 1.0) or 1.0 for r in rows)
+    wavg = lambda k: sum((safe_float(r.get(k), 0.0) or 0.0) * (safe_float(r.get("samples"), 1.0) or 1.0)
+                         for r in rows) / tot
+    return {"arrivalDelayMinutes": wavg("arrivalDelayMinutes"), "departureDelayMinutes": wavg("departureDelayMinutes"),
+            "samples": tot, "maxDelayMinutes": max(safe_float(r.get("maxDelayMinutes"), 0.0) or 0.0 for r in rows),
+            "ontimeCount": sum(safe_float(r.get("ontimeCount"), 0.0) or 0.0 for r in rows)}
+
+
+def history_from_overlay(ov, train, station, d, idx, kind, dow, now):
+    row = pick_row(ov, train, station, dow)
+    if not row:
+        return {}
+    meet = safe_float(row.get("arrivalDelayMinutes" if kind == "arrival" else "departureDelayMinutes"))
+    if meet is None:
+        return {}
+    n = safe_float(row.get("samples"))
+    out = {"meet": meet, "src": "overlay", "n": n, "max_delay": safe_float(row.get("maxDelayMinutes")),
+           "ontime_rate": clamp(safe_float(row.get("ontimeCount"), 0.0) / n, 0.0, 1.0) if n else None}
+    code, rem = anchor_info(d, idx, kind, now)
+    if code:
+        arow = pick_row(ov, train, code, dow)
+        here = safe_float((arow or {}).get("departureDelayMinutes"))
+        if here is not None:
+            out.update(here=here, anchor=code, rem_frac=rem if rem is not None else 1.0)
+    return out
+
+
+def reliability_of(ov, train, prior=0.01, strength=20.0):
+    """Chance a not-yet-started run is cancelled or diverted away from our stop.
+    Rates from few samples are noisy, so they are shrunk toward a 1% prior (Beta-binomial, 20 pseudo-days);
+    a diversion only sometimes skips our station, so it counts half as much as a cancellation."""
+    for r in (ov or {}).get("reliability") or []:
+        if str(r.get("train")) == str(train):
+            n = max(safe_float(r.get("samples"), 0.0) or 0.0, 0.0)
+            shrunk = lambda rate: ((safe_float(rate, 0.0) or 0.0) * n + prior * strength) / (n + strength)
+            return clamp(shrunk(r.get("cancelRate")) + 0.5 * shrunk(r.get("divertRate")), 0.0, 0.2)
+    return 0.0
 
 
 def recent_runs(key, train, start_date, days, notes):
@@ -413,8 +496,25 @@ def recent_runs(key, train, start_date, days, notes):
             if a is not None or dp is not None:
                 row[str(s.get("stationCode", "")).upper()] = (a, dp)
         if row:
+            row["__k__"] = back
             runs.append(row)
     return runs
+
+
+def pair_base_rate(runs1, runs2, station, gap_min, walk):
+    """How often did THIS connection actually work on recent days? (Laplace-smoothed; real outcomes.)"""
+    m2 = {r["__k__"]: r for r in runs2 or []}
+    n = made = 0
+    for r1 in runs1 or []:
+        r2 = m2.get(r1["__k__"])
+        if not r2 or station not in r1 or station not in r2:
+            continue
+        a, b = r1[station][0], r2[station][1]
+        if a is None or b is None:
+            continue
+        n += 1
+        made += (gap_min + b - a) >= walk
+    return {"p": round((made + 1) / (n + 2), 3), "n": n, "made": made}
 
 
 def empirical_fit(runs, anchor, station, x_now):
@@ -432,7 +532,7 @@ def empirical_fit(runs, anchor, station, x_now):
     res = sorted(y - (a + b * x) for x, y in pairs)
     q = lambda f: res[min(int(f * n), n - 1)]
     infl = (1 + 1 / n) ** 0.5
-    return {"mu": max(a + b * x_now, 0.0), "se": max(-q(0.16), 2.0) * infl, "sl": max(q(0.84), 3.0) * infl, "n": n}
+    return {"mu": max(a + b * x_now + q(0.5), 0.0), "se": max(-q(0.16), 2.0) * infl, "sl": max(q(0.84), 3.0) * infl, "n": n}
 
 
 # ================================================================ weather
@@ -488,7 +588,7 @@ def fetch_visibility(lat, lon, when, *, now, hourly_data=None):
 # ================================================================ backups
 def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk, walk_sd, notes):
     """Trains to `dest` leaving after you could realistically be there, ranked by the chance of catching
-    them (then earliest arrival). Departures are timetable times; their own delays are not fetched."""
+    them (then earliest arrival). Departures are timetable times; their live delay at the station is used when RailRadar reports one."""
     meta = {"dest": dest, "window_hr": MAX_BACKUP_WINDOW_HR, "raw_trains_seen": 0}
     if not dest:
         return [], meta
@@ -496,7 +596,10 @@ def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk,
     day = earliest.astimezone(IST).date()
     while day <= latest.astimezone(IST).date():
         try:
-            data = rr(f"/trains/between/{station}/{dest}", key, date=day.isoformat())
+            try:       # live=true adds each train's current delay/status at `station`
+                data = rr(f"/trains/between/{station}/{dest}", key, date=day.isoformat(), live=True)
+            except ApiError:
+                data = rr(f"/trains/between/{station}/{dest}", key, date=day.isoformat())
         except ApiError as e:
             notes.append(f"backup lookup {station}->{dest} on {day} failed ({e})")
             data = {}
@@ -511,6 +614,10 @@ def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk,
             dep = datetime(day.year, day.month, day.day, int(m.group(1)), int(m.group(2)), tzinfo=IST)
             if dep < earliest or dep > latest:
                 continue
+            lv = t.get("live") or {}
+            if str(lv.get("type", "")).lower() == "departed":
+                continue                                   # already gone
+            late = safe_float(lv.get("delayMinutes"))
             seen.add(no)
             am = re.match(r"^\s*(\d{1,2}):(\d{2})", str((t.get("to") or {}).get("arrival") or ""))
             arr = None
@@ -518,8 +625,10 @@ def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk,
                 arr = datetime(day.year, day.month, day.day, int(am.group(1)), int(am.group(2)), tzinfo=IST)
                 arr += timedelta(days=1) if arr < dep else timedelta(0)
             item = {"train_no": no, "name": tr.get("name") or no, "to": dest, "departure": de.iso(dep),
-                    "probability": round(de.p_connect(A, {"exact": 0.0}, de.minutes_between(s_arr, dep),
-                                                      walk, walk_sd), 3), "_k": (arr or dep, dep)}
+                    "live_delay_min": late,
+                    "probability": round(de.p_connect(A, {"exact": max(late or 0.0, 0.0)},
+                                                      de.minutes_between(s_arr, dep), walk, walk_sd), 3),
+                    "_k": (arr or dep, dep)}
             if arr:
                 item["arrival"] = de.iso(arr)
             found.append(item)
@@ -536,8 +645,9 @@ def fetch_backups(key, station, dest, leg2_no, s_arr, A, earliest, latest, walk,
 
 # ================================================================ pipeline
 def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg2_date=None, api_key=None,
-                          transfer_min=10.0, variance_min=3.0, sample_days=0, max_gap_hr=12.0, origin=None, strict=True, past_runs=None,
-                          history1=None, history2=None, last_known_leg1=None, prev_state=None,
+                          transfer_min=10.0, variance_min=3.0, sample_days=0, max_gap_hr=12.0, origin=None, strict=True, past_runs=None, past_runs2=None,
+                          history1=None, history2=None, overlay=None, last_known_leg1=None, prev_state=None,
+                          authoritative=False, prev_minutes_to_junction=None,
                           weather_hourly=None, coords_override=None, params=None, now=None):
     """Cache-friendly: pass past_runs / history1 / history2 / weather_hourly from DynamoDB (they change
     slowly) and persist result['pin'], result['next_last_known'] and result['cache']['past_runs']."""
@@ -545,9 +655,12 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
     station = station.upper()
     now = de.parse_ts(now) if now else datetime.now(timezone.utc)
     notes, warnings = [], []
+    calls0 = CALLS["n"]
+    # fresher (uncached) positions when the train is close to the station
+    auth = bool(authoritative or (prev_minutes_to_junction is not None and prev_minutes_to_junction <= 120))
 
     # ---- leg 1
-    d1 = fetch_leg1(key, leg1, station, leg1_date, now)
+    d1 = fetch_leg1(key, leg1, station, leg1_date, now, auth)
     ex1 = exception_types(d1)
     i1, s1 = find_stop_with_idx(d1, station)
     validate_stop("leg1", leg1, station, s1, "arrival")
@@ -557,7 +670,7 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
                      "(pass --leg1-date / pin the run if you meant another day)")
 
     # ---- leg 2 (the booked run)
-    d2 = fetch_leg2(key, leg2, station, leg2_date, s_arr)
+    d2 = fetch_leg2(key, leg2, station, leg2_date, s_arr, auth)
     ex2 = exception_types(d2)
     i2, s2 = find_stop_with_idx(d2, station)
     validate_stop("leg2", leg2, station, s2, "departure")
@@ -579,11 +692,42 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
                                        origin, dest, strict)
     warnings += pair_warns
 
-    # ---- past performance for leg 1
-    hist1 = build_history(key, leg1, d1, station, i1, "arrival", now, notes, history1, "leg1")
+    # ---- past performance: ONE overlay call gives day-of-week stats (with sample counts) for both trains
+    dow1 = s_arr.astimezone(IST).isoweekday()
+    dow2 = s_dep.astimezone(IST).isoweekday()
+    a1 = last_observed_halt(d1.get("route") or [], i1)[1]
+    a2 = last_observed_halt(d2.get("route") or [], i2)[1]
+    code = lambda a: str(a.get("stationCode", "")).upper() if a else None
+    ov = overlay
+    if ov is None:
+        pairs = [(leg1, station), (leg2, station)] + [(t, c) for t, c in ((leg1, code(a1)), (leg2, code(a2))) if c]
+        try:
+            ov = fetch_overlay(key, pairs, [leg1, leg2], [d1.get("startDate"), d2.get("startDate")])
+        except ApiError as e:
+            notes.append(f"overlay unavailable ({e}); falling back to all-days averages")
+            ov = {}
+    hist1 = history_from_overlay(ov, leg1, station, d1, i1, "arrival", dow1, now) if ov else {}
+    hist2 = history_from_overlay(ov, leg2, station, d2, i2, "departure", dow2, now) if ov else {}
+    if not hist1:
+        hist1 = build_history(key, leg1, d1, station, i1, "arrival", now, notes, history1, "leg1")
+    if not hist2:
+        hist2 = build_history(key, leg2, d2, station, i2, "departure", now, notes, history2, "leg2")
+    for e in (ov or {}).get("exceptions") or []:
+        et = str(e.get("type", "")).upper()
+        if et and str(e.get("train", "")) in (str(leg1), str(leg2)):
+            (ex1 if str(e.get("train")) == str(leg1) else ex2).add(et)
+            warnings.append(f"overlay: train {e.get('train')} {et} {e.get('message') or ''}".strip())
     runs = past_runs
     if runs is None and sample_days:
         runs = recent_runs(key, leg1, d1.get("startDate"), sample_days, notes)
+    runs2 = past_runs2
+    if runs2 is None and sample_days:
+        runs2 = recent_runs(key, leg2, d2.get("startDate"), sample_days, notes)
+    base_rate = None
+    if runs and runs2:
+        base_rate = pair_base_rate(runs, runs2, station, de.minutes_between(s_arr, s_dep), walk_need)
+        if base_rate["n"] < 5:
+            base_rate = None
     emp = None
     if runs:
         hist1["samples"] = [r[station][0] for r in runs if station in r and r[station][0] is not None]
@@ -626,12 +770,10 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
         tel2 = {"departed": True, "delay_min": observed_delay(s2, "departure") or 0.0}
     elif d2.get("isLive") and d2_delay is not None:
         tel2 = {"source": "live", "delay_min": max(d2_delay, 0.0), "last_seen_at": d2.get("lastUpdatedAt"),
-                "trend_min_per_hr": observed_trend(d2.get("route") or [], i2)}
-        tel2["hist"] = build_history(key, leg2, d2, station, i2, "departure", now, notes, history2, "leg2")
+                "trend_min_per_hr": observed_trend(d2.get("route") or [], i2), "hist": hist2}
     else:
-        h2 = build_history(key, leg2, d2, station, i2, "departure", now, notes, history2, "leg2")
-        tel2 = {"source": "history" if h2.get("meet") is not None else "none", "delay_min": 0.0,
-                "last_seen_at": None, "hist": h2}
+        tel2 = {"source": "history" if hist2.get("meet") is not None else "none", "delay_min": 0.0,
+                "last_seen_at": None, "hist": hist2}
 
     # ---- platforms & weather
     p1, p2 = norm_platform(s1.get("platform")), norm_platform(s2.get("platform"))
@@ -650,7 +792,13 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
 
     trip = {"leg1_train": leg1, "leg2_train": leg2, "transfer_station": station,
             "leg1_sched_arrival": de.iso(s_arr), "leg2_departure": de.iso(s_dep),
-            "platform_transfer_min": float(transfer_min) + xw, "platform_variance_min": float(variance_min) + xs}
+            "platform_transfer_min": float(transfer_min) + xw, "platform_variance_min": float(variance_min) + xs,
+            "base_rate": base_rate,
+            # unannounced cancel/divert risk only matters for runs that have not started yet
+            "disrupt_prob": round(1.0 - (1.0 - (0.0 if tel1["source"] in ("observed", "live", "cached-live")
+                                                 else reliability_of(ov, leg1)))
+                                  * (1.0 - (0.0 if tel2.get("source", "departed") in ("live", "departed")
+                                            else reliability_of(ov, leg2))), 4)}
     res = de.evaluate(trip, tel1, tel2, weather, now, prev_state=prev_state, params=params)
 
     # ---- exceptions override the numbers
@@ -694,7 +842,9 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
         "reason": reason, "margin_min": res["margin_min"], "confidence": round(conf, 2),
         "eta_p50": res["eta_p50"], "eta_p90": res["eta_p90"], "predicted_arrival": res["eta_p50"],
         "already_arrived": res["already_arrived"], "is_stale": res["is_stale"],
-        "pair_check": pair_info,
+        "pair_check": pair_info, "api_calls": CALLS["n"] - calls0, "minutes_to_junction": res["minutes_to_junction"],
+        "evidence": res["components"]["evidence_leg1"],
+        "train_types": {"leg1": (d1.get("train") or {}).get("type"), "leg2": (d2.get("train") or {}).get("type")},
         "leg1": {"train": leg1, "name": d1.get("trainName"), "run_start_date": d1.get("startDate"),
                  "scheduled_arrival": de.iso(s_arr), "delay_min": tel1["delay_min"], "delay_source": tel1["source"],
                  "live_delay_min": tel1["delay_min"] if tel1["source"] in ("observed", "live", "cached-live") else None,
@@ -715,7 +865,8 @@ def live_connection_score(leg1, leg2, station, *, dest=None, leg1_date=None, leg
         "warnings": warnings, "notes": notes,
         "pin": {"leg1_date": d1.get("startDate"), "leg2_date": d2.get("startDate")},
         "next_last_known": nlk,
-        "cache": {"past_runs": runs, "history1": hist1.get("meet") is not None},
+        "base_rate": base_rate,
+        "cache": {"past_runs": runs, "past_runs2": runs2, "overlay": ov or None},
         "engine_inputs": {"trip": trip, "leg1": tel1, "leg2": tel2, "weather": weather, "now": de.iso(now)},
     }
 
@@ -746,47 +897,82 @@ def pretty(r, leg1, leg2, station):
                 f"fog +{b['fog_penalty_min']} min (visibility {r['weather'].get('visibility_m')} m) | "
                 f"uncertainty -{b['uncertainty_early_min']}/+{b['uncertainty_late_min']} min | "
                 f"{b['past_runs_used']} past runs fitted"]
+    if r.get("evidence"):
+        out.append("evidence weights: " + ", ".join(f"{k} {int(v * 100)}%" for k, v in
+                                                  sorted(r["evidence"].items(), key=lambda kv: -kv[1])))
+    if r.get("base_rate"):
+        br = r["base_rate"]
+        out.append(f"track record: this exact connection worked on {br['made']} of the last {br['n']} days")
     for fb in r["fallbacks"]:
         out.append(f"backup: {fb['name']} ({fb['train_no']}) [{fb['feasibility']}] dep {fmt_both(fb['departure'])}"
-                   f"{' arr ' + fmt_both(fb['arrival']) if fb.get('arrival') else ''} | chance {round(fb['probability'] * 100)}%")
+                   f"{' arr ' + fmt_both(fb['arrival']) if fb.get('arrival') else ''}"
+                   f"{' (running ' + format(fb['live_delay_min'], 'g') + ' min late)' if fb.get('live_delay_min') else ''} | chance {round(fb['probability'] * 100)}%")
     if not r["fallbacks"] and not r["backup_meta"].get("skipped"):
         out.append("backups: none found")
     out += [f"WARNING: {x}" for x in r["warnings"]] + [f"note: {x}" for x in r["notes"] if x]
+    out.append(f"RailRadar calls used: {r.get('api_calls')}")
     out.append(f"pin these runs for monitoring: --leg1-date {r['pin']['leg1_date']} --leg2-date {r['pin']['leg2_date']}")
     return "\n".join(out)
 
 
-def suggest(station, key, limit=60):
+def suggest(station, key, limit=60, after=None, before=None):
+    """Timetable of trains that HALT at `station`, optionally only those between two clock times (IST)."""
     data = rr(f"/stations/{station.upper()}/trains", key)
-    rows = [((t.get("stop") or {}).get("arrival") or "--:--", (t.get("stop") or {}).get("departure") or "--:--",
-             t["train"]["number"], t["train"].get("name", ""), (t["train"].get("destination") or {}).get("code", ""))
-            for t in data.get("trains", []) if (t.get("stop") or {}).get("isHalt") is not False]
+    lo, hi = (after or "00:00"), (before or "23:59")
+    rows = []
+    for t in data.get("trains", []):
+        st = t.get("stop") or {}
+        if st.get("isHalt") is False:
+            continue
+        arr, dep = st.get("arrival") or "--:--", st.get("departure") or "--:--"
+        when = arr if arr != "--:--" else dep
+        if not (lo <= when <= hi or lo <= dep <= hi):
+            continue
+        tr = t["train"]
+        rows.append((when, arr, dep, tr["number"], (tr.get("destination") or {}).get("code", ""),
+                     ",".join(d[:2] for d in tr.get("runDays") or []) or "?", tr.get("name", "")))
     rows.sort()
-    print(f"Trains halting at {station.upper()}: {len(rows)} (showing {min(limit, len(rows))})\nARR    DEP    NUMBER  TO     NAME")
-    for a, d, n, name, dest in rows[:limit]:
-        print(f"{a:<6} {d:<6} {n:<7} {dest:<6} {name}")
+    print(f"Trains halting at {station.upper()} between {lo} and {hi}: {len(rows)} (showing {min(limit, len(rows))})")
+    print("ARR    DEP    NUMBER  TO     RUNS ON                  NAME")
+    for _, a, d, n, dest, days, name in rows[:limit]:
+        print(f"{a:<6} {d:<6} {n:<7} {dest:<6} {days:<24} {name}")
+    print(f"\nPick leg1 (ARR time) and a leg2 (DEP time) 30-90 min later, then run:")
+    print(f"  python live_score.py <leg1> <leg2> {station.upper()} --dest <final destination> --samples 14")
+
+
+def iso_date(v):
+    try:
+        return Date.fromisoformat(v).isoformat() if len(v) == 10 else (_ for _ in ()).throw(ValueError)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{v[:30]}' is not a date in YYYY-MM-DD form (check for pasted text)")
 
 
 def main():
     p = argparse.ArgumentParser(description="Fog Mode live connection scorer")
     p.add_argument("leg1", nargs="?"); p.add_argument("leg2", nargs="?"); p.add_argument("station", nargs="?")
     p.add_argument("--dest", help="final destination: must be on leg2 after the station"); p.add_argument("--origin", help="where you board leg1: must be on leg1 before the station"); p.add_argument("--lenient", action="store_true", help="warn instead of failing on a bad pair"); p.add_argument("--suggest", metavar="STATION")
-    p.add_argument("--leg1-date"); p.add_argument("--leg2-date")
+    p.add_argument("--after", help="with --suggest: only trains at/after HH:MM"); p.add_argument("--before", help="with --suggest: only trains at/before HH:MM"); p.add_argument("--limit", type=int, default=60); p.add_argument("--leg1-date", type=iso_date); p.add_argument("--leg2-date", type=iso_date)
     p.add_argument("--transfer", type=float, default=10.0); p.add_argument("--variance", type=float, default=3.0)
     p.add_argument("--max-gap-hr", type=float, default=12.0, help="refuse pairs whose scheduled gap is longer")
-    p.add_argument("--samples", type=int, default=0, help="past runs to learn from (1 API call each)")
+    p.add_argument("--authoritative", action="store_true", help="bypass RailRadar cache (use when the train is near)")
+    p.add_argument("--probe-overlay", action="store_true", help="print the raw delay-overlay response and exit")
+    p.add_argument("--samples", type=int, default=0, help="past days to learn from (2 API calls per day: both trains)")
     p.add_argument("--params", help="JSON written by calibrate.py fit")
     p.add_argument("--log", help="append engine inputs to this .jsonl (for calibrate.py)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     try:
         if a.suggest:
-            return suggest(a.suggest, load_key())
+            return suggest(a.suggest, load_key(), a.limit, a.after, a.before)
         if not (a.leg1 and a.leg2 and a.station):
             p.error("need: leg1 leg2 station  (or --suggest STATION)")
+        if a.probe_overlay:       # verify the day-of-week encoding yourself before trusting it
+            print(json.dumps(fetch_overlay(load_key(), [(a.leg1, a.station.upper()), (a.leg2, a.station.upper())],
+                                           [a.leg1, a.leg2], [a.leg1_date, a.leg2_date]), indent=2))
+            return
         r = live_connection_score(a.leg1, a.leg2, a.station, dest=a.dest, leg1_date=a.leg1_date,
                                   leg2_date=a.leg2_date, transfer_min=a.transfer, variance_min=a.variance,
-                                  sample_days=a.samples, max_gap_hr=a.max_gap_hr, origin=a.origin, strict=not a.lenient,
+                                  sample_days=a.samples, authoritative=a.authoritative, max_gap_hr=a.max_gap_hr, origin=a.origin, strict=not a.lenient,
                                   params=json.loads(Path(a.params).read_text()) if a.params else None)
     except ApiError as e:
         raise SystemExit(f"error: {e}")

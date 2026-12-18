@@ -73,8 +73,9 @@ def fit(path, out):
     if len(recs) < 50:
         sys.exit(f"{len(recs)} labelled records is too few to fit (need ~50+, ideally hundreds)")
     best = None
-    for sc, bias, tp in itertools.product((0.6, 0.8, 1.0, 1.25, 1.5, 2.0), (-5, 0, 5, 10), (0.02, 0.04, 0.08)):
-        params = {"sigma_scale": sc, "bias_min": bias, "tail_prob": tp}
+    for sc, bias, tp, fi in itertools.product((0.6, 0.8, 1.0, 1.25, 1.5, 2.0), (-5, 0, 5, 10),
+                                               (0.02, 0.04, 0.08), (0.0, 0.3, 0.6)):
+        params = {"sigma_scale": sc, "bias_min": bias, "tail_prob": tp, "fusion_infl": fi}
         ll = losses(recs, params)[1]
         if best is None or ll < best[0]:
             best = (ll, params)
