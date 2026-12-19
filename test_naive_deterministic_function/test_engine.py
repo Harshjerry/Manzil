@@ -429,6 +429,196 @@ def test_backups_use_live_delay_and_skip_departed():
     assert a1["live_delay_min"] == 45
 
 
+# ---------------- cross-station transfers (GWL -> NZM -> NDLS -> JAT)
+def test_connecting_train_margin_not_double_subtracted():
+    t = trip(gap=120)
+    t["arr_station"], t["dep_station"] = "NZM", "NDLS"
+    t["transfer_options"] = [{
+        "mode": "connecting_train", "source": "railradar", "walk_arr_min": 8.0, "walk_dep_min": 10.0,
+        "trains": [{
+            "train_no": "64091", "name": "EMU", "departure": T(11, 45), "arrival": T(12, 10),
+            "gap_1c": 45.0, "gap_c2": 50.0, "ride_min": 25.0, "delay_min": 0.0, "delay_is_live": True,
+            "se_dep": 0.0, "sl_dep": 0.0, "run_se": 1.0, "run_sl": 2.0,
+        }],
+    }]
+    r = de.evaluate(t, L1(20, src="observed"), {"source": "none", "delay_min": 0}, {}, NOW)
+    # sched arr 11:00, leg1 arr 11:20 (e_arr=20), train dep 11:45 (gap_1c=45), arr 12:10 (+10 walk=12:20), leg2 dep 13:00 -> margin 40
+    assert abs(r["margin_min"] - 40.0) < 0.5, r["margin_min"]
+    assert abs(r["walk_min"] - 60.0) < 0.5, r["walk_min"]
+
+
+def test_mode_tiebreak_prefers_faster_when_both_very_safe():
+    A = de.delay_model("arrival", L1(0, src="observed"), {}, NOW, NOW + timedelta(minutes=60))
+    B = {"exact": 0.0}
+    opts = [
+        {"mode": "connecting_train", "source": "railradar", "walk_arr_min": 8.0, "walk_dep_min": 10.0,
+         "trains": [{"train_no": "111", "name": "SlowShuttle", "gap_1c": 60.0, "gap_c2": 100.0,
+                     "ride_min": 25.0, "delay_min": 0.0, "se_dep": 0.0, "sl_dep": 0.0, "run_se": 1.0, "run_sl": 2.0}]},
+        {"mode": "cab", "source": "live_traffic", "drive_min": 18.0, "exit_min": 6.0, "pickup_wait_min": 5.0, "entry_min": 6.0},
+    ]
+    chosen, _, fb = de.evaluate_transfer_options(A, B, 180.0, opts)
+    assert chosen["mode"] == "cab" and fb["mode"] == "connecting_train"
+
+
+def test_cross_station_nzm_ndls_vande_bharat_flow():
+    l1 = {
+        "trainNumber": "20171", "trainName": "RKMP NZM Vande Bharat",
+        "train": {"runDays": ["fri", "sat"], "source": {"code": "RKMP"}},
+        "startDate": "2026-12-18", "isLive": True, "lastUpdatedAt": NOW.isoformat(),
+        "delayMinutes": 15, "exceptions": [], "status": "running",
+        "route": [
+            stop("GWL", T(9, 10), T(9, 12), "departed", actualDeparture=T(9, 25), delayDeparture=15,
+                 actualArrival=T(9, 23), delayArrival=13, provenance="observed"),
+            stop("NZM", T(11, 30), None, "upcoming", platform="4", lat=28.5889, lng=77.2535),
+        ],
+    }
+    l2 = {
+        "trainNumber": "22439", "trainName": "NDLS SVDK Vande Bharat",
+        "train": {"runDays": ["fri", "sat"], "destination": {"code": "SVDK"}},
+        "startDate": "2026-12-18", "isLive": True, "lastUpdatedAt": NOW.isoformat(),
+        "delayMinutes": 0, "exceptions": [], "status": "running",
+        "route": [
+            stop("NDLS", None, T(13, 0), "upcoming", platform="16", departureDay=1, lat=28.6428, lng=77.2191),
+            stop("JAT", T(19, 30), None, "upcoming"),
+        ],
+    }
+    delay_doc = {"summary": {"punctualityPercentage": 70.0},
+                 "route": [{"stationCode": "NZM", "arrivalDelayMinutes": 10},
+                           {"stationCode": "NDLS", "departureDelayMinutes": 5}]}
+    between_nzm_ndls = {"trains": [
+        {"train": {"number": "64091", "name": "NZM-NDLS EMU"}, "from": {"departure": "12:05"}, "to": {"arrival": "12:25"},
+         "live": {"type": "upcoming", "delayMinutes": 0}},
+    ]}
+    between_ndls_jat = {"trains": [
+        {"train": {"number": "12425", "name": "Jammu Rajdhani"}, "from": {"departure": "20:40"}, "to": {"arrival": "05:00"}},
+    ]}
+    seen_google = []
+    orig_http = ls.http_json
+
+    def fake_rr(path, key, **p):
+        if path == "/trains/20171/live":
+            return l1
+        if path == "/trains/22439/live":
+            return l2
+        if path.endswith("/delay"):
+            return delay_doc
+        if "/between/NZM/NDLS" in path:
+            return between_nzm_ndls
+        if "/between/NDLS/JAT" in path:
+            return between_ndls_jat
+        raise ls.ApiError("unexpected " + path)
+
+    def fake_http(url, headers=None, timeout=8.0, retries=2, body=None):
+        seen_google.append(body)
+        if body["travelMode"] == "DRIVE":
+            return {"routes": [{"duration": "1320s", "staticDuration": "960s", "distanceMeters": 8400}]}
+        return {"routes": [{"duration": "1800s", "distanceMeters": 9200, "legs": [{"steps": [
+            {"travelMode": "WALK", "staticDuration": "240s"},
+            {"travelMode": "TRANSIT", "staticDuration": "780s",
+             "transitDetails": {"transitLine": {"nameShort": "Pink Line", "vehicle": {"type": "SUBWAY"}}}},
+            {"travelMode": "TRANSIT", "staticDuration": "420s",
+             "transitDetails": {"transitLine": {"nameShort": "Yellow Line", "vehicle": {"type": "SUBWAY"}}}},
+            {"travelMode": "WALK", "staticDuration": "180s"},
+        ]}]}]}
+
+    try:
+        ls.rr = fake_rr
+        ls.rr_post = lambda *a, **k: {"delays": [], "reliability": [], "exceptions": []}
+        ls.fetch_visibility = lambda *a, **k: {"visibility_m": 2500.0, "approach_min_visibility_m": 2500.0}
+        ls.http_json = fake_http
+        r = ls.live_connection_score("20171", "22439", "NZM:NDLS", origin="GWL", dest="JAT",
+                                     api_key="x", maps_key="gm", geoapify_key="", now=NOW)
+    finally:
+        ls.http_json = orig_http
+
+    assert not r["same_station"] and 5.0 < r["inter_station_km"] < 10.0
+    modes = {o["mode"]: o for o in r["transfer"]["options"]}
+    assert set(modes) == {"cab", "metro", "connecting_train"}
+    assert modes["cab"]["source"] == "live_traffic" and modes["cab"]["drive_min"] == 22.0
+    assert modes["metro"]["source"] == "live_transit" and modes["metro"]["ride_min"] == 20.0
+    # Verify metro did NOT double-count 30m total + 20m ride
+    assert modes["metro"]["expected_transfer_min"] < 46.0
+    assert modes["connecting_train"]["available"] is True and modes["connecting_train"]["train_no"] == "64091"
+    # Verify Google Routes received delayed leg1 ETA (~11:45 IST = 06:15 UTC), not scheduled 11:30
+    assert any("06:15:00Z" in (b.get("departureTime") or "") for b in seen_google)
+    txt = ls.pretty(r, "20171", "22439", "NZM:NDLS")
+    assert "NZM -> NDLS" in txt and "cab" in txt and "metro" in txt and "connecting_train" in txt
+
+
+def test_geoapify_cab_and_metro_flow():
+    l1 = {
+        "trainNumber": "20171", "trainName": "Vande Bharat",
+        "train": {"runDays": ["fri"], "source": {"code": "RKMP"}},
+        "startDate": "2026-12-18", "isLive": True, "lastUpdatedAt": NOW.isoformat(),
+        "delayMinutes": 10, "exceptions": [], "status": "running",
+        "route": [stop("GWL", T(9, 10), T(9, 12), "departed", actualDeparture=T(9, 20), delayDeparture=10, provenance="observed"),
+                  stop("NZM", T(11, 30), None, "upcoming", platform="4", lat=28.5889, lng=77.2535)],
+    }
+    l2 = {
+        "trainNumber": "22439", "trainName": "Vande Bharat",
+        "train": {"runDays": ["fri"], "destination": {"code": "JAT"}},
+        "startDate": "2026-12-18", "isLive": True, "lastUpdatedAt": NOW.isoformat(),
+        "delayMinutes": 0, "exceptions": [], "status": "running",
+        "route": [stop("NDLS", None, T(13, 20), "upcoming", platform="16", departureDay=1, lat=28.6428, lng=77.2191),
+                  stop("JAT", T(19, 30), None, "upcoming")],
+    }
+    orig_http = ls.http_json
+
+    def fake_rr(path, key, **p):
+        if path == "/trains/20171/live": return l1
+        if path == "/trains/22439/live": return l2
+        if path.endswith("/delay"): return {"route": []}
+        if "/between/" in path: return {"trains": []}
+        raise ls.ApiError("unexpected " + path)
+
+    def fake_http(url, headers=None, timeout=8.0, retries=2, body=None):
+        if "v2/places" in url:
+            if "77.2535" in url:
+                return {"features": [{"properties": {"name": "Sarai Kale Khan - Nizamuddin", "distance": 367},
+                                      "geometry": {"coordinates": [77.2572, 28.5887]}}]}
+            return {"features": [{"properties": {"name": "New Delhi", "distance": 364},
+                                  "geometry": {"coordinates": [77.2227, 28.6435]}}]}
+        if "mode=drive" in url:
+            return {"features": [{"properties": {"distance": 10556, "time": 2507.3}}]}
+        if "mode=approximated_transit" in url:
+            return {"features": [{"properties": {"legs": [{"steps": [
+                {"time": 1003, "instruction": {"text": "Take the Pink Line toward Majlis Park. (5 stops)"}},
+                {"time": 213, "instruction": {"text": "Walk to INA (Yellow Line)"}},
+                {"time": 959, "instruction": {"text": "Take the Yellow Line toward Samaypur Badli. (7 stops)"}},
+            ]}]}}]}
+        raise ls.ApiError("unexpected " + url)
+
+    try:
+        ls.rr = fake_rr
+        ls.rr_post = lambda *a, **k: {"delays": [], "reliability": [], "exceptions": []}
+        ls.fetch_visibility = lambda *a, **k: {"visibility_m": 2500.0, "approach_min_visibility_m": 2500.0}
+        ls.http_json = fake_http
+        r = ls.live_connection_score("20171", "22439", "NZM:NDLS", origin="GWL", dest="JAT",
+                                     api_key="x", maps_key="", geoapify_key="gk", now=NOW)
+    finally:
+        ls.http_json = orig_http
+
+    modes = {o["mode"]: o for o in r["transfer"]["options"]}
+    assert modes["cab"]["provider"] == "geoapify" and modes["cab"]["source"] == "approximated_traffic"
+    assert modes["cab"]["drive_min"] == 41.8 and modes["cab"]["distance_km"] == 10.6
+    assert modes["metro"]["provider"] == "geoapify" and modes["metro"]["line"] == "Pink Line -> Yellow Line"
+    assert modes["metro"]["interchanges"] == 1 and abs(modes["metro"]["ride_min"] - 32.7) < 0.2
+
+
+def test_cross_station_distance_threshold_enforced():
+    w = fake_world()
+    # Move leg2 departure station to AGC (~180 km from BPL)
+    w[1]["route"][0]["stationCode"] = "AGC"
+    w[1]["route"][0]["lat"] = 27.157
+    w[1]["route"][0]["lng"] = 77.989
+    patch(w)
+    try:
+        ls.live_connection_score("12002", "12919", "BPL:AGC", api_key="x", maps_key="", geoapify_key="", now=NOW)
+        assert False, "should reject stations >= 25 km apart"
+    except ls.ApiError as e:
+        assert "threshold is < 25 km" in str(e)
+
+
 if __name__ == "__main__":
     import sys
     fails = 0

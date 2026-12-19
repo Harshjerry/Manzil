@@ -30,19 +30,24 @@ def label(path):
         if r.get("made") is not None:
             continue
         try:
-            a = stop(r["leg1"], r["pin"]["leg1_date"], r["station"], "Arrival")
-            d = stop(r["leg2"], r["pin"]["leg2_date"], r["station"], "Departure")
+            i = r.get("inputs") or r.get("engine_inputs") or {}
+            trip = i.get("trip") or {}
+            arr_st = r.get("arr_station") or trip.get("arr_station") or r["station"]
+            dep_st = r.get("dep_station") or trip.get("dep_station") or r["station"]
+            a = stop(r["leg1"], r["pin"]["leg1_date"], arr_st, "Arrival")
+            d = stop(r["leg2"], r["pin"]["leg2_date"], dep_st, "Departure")
         except ls.ApiError:
             continue
         if a and d:
-            r["made"] = de.minutes_between(a, d) >= r["inputs"]["trip"]["platform_transfer_min"]
+            req_min = r.get("walk_min") or trip.get("platform_transfer_min", 10.0)
+            r["made"] = de.minutes_between(a, d) >= req_min
             n += 1
     open(path, "w", encoding="utf-8").write("".join(json.dumps(r) + "\n" for r in recs))
     print(f"labelled {n} records")
 
 
 def predict(r, params=None):
-    i = r["inputs"]
+    i = r.get("inputs") or r["engine_inputs"]
     return de.evaluate(i["trip"], i["leg1"], i["leg2"], i["weather"], de.parse_ts(i["now"]),
                        params=params)["catch_probability"]
 
